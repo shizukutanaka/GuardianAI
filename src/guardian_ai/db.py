@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import os
 import sqlite3
+import stat
 import threading
 
 from guardian_ai.paths import data_dir
@@ -489,6 +490,29 @@ def record_tasks(conn: sqlite3.Connection, agent: str, complexity: str,
     conn.commit()
 
 
+def _prune_rotated_files(directory, pattern: str, keep: int = 10) -> None:
+    """Best-effort pruning for rotation files without failing the writer."""
+    try:
+        matches = list(directory.glob(pattern))
+    except OSError:
+        return
+    entries = []
+    for path in matches:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        entries.append((info.st_mtime_ns, path.name, path))
+    entries.sort(key=lambda entry: (entry[0], entry[1]))
+    for _, _, old in entries[:-keep]:
+        try:
+            old.unlink()
+        except OSError:
+            continue
+
+
 def export_audit(conn: sqlite3.Connection, limit: int = None,
                  out_dir: str = None) -> str:
     """Export audit entries as an AES-256-GCM file. Exports ALL entries by
@@ -563,9 +587,7 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
         os.chmod(path, 0o600)
     # keep only the latest 10 exports - an unbounded folder would repeat
     # the audit-growth problem it was meant to solve.
-    for old in sorted(directory.glob("audit_export_*.enc"),
-                      key=lambda p: (p.stat().st_mtime_ns, p.name))[:-10]:
-        old.unlink()
+    _prune_rotated_files(directory, "audit_export_*.enc")
     return str(path)
 
 
@@ -594,9 +616,7 @@ def backup_database(conn: sqlite3.Connection, out_dir: str = None) -> str:
     conn.execute("VACUUM INTO ?", (str(path),))
     if os.name != "nt":
         os.chmod(path, 0o600)
-    for old in sorted(directory.glob("audit-*.db"),
-                      key=lambda p: (p.stat().st_mtime_ns, p.name))[:-10]:
-        old.unlink()
+    _prune_rotated_files(directory, "audit-*.db")
     return str(path)
 
 
