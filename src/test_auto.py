@@ -1019,6 +1019,32 @@ def test():
     assert by_id[7]["error"]["code"] == -32601
     assert by_id[8]["result"]["isError"] is True
 """ + FOOTER,
+
+    "mcp_params": HEADER + """
+def test():
+    import io, json
+    from guardian_ai.mcp_server import handle_message, serve
+
+    # Non-object params are a protocol error, not a server-crashing
+    # AttributeError.
+    bad = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": "x"}
+    resp = handle_message(bad)
+    assert resp["id"] == 1
+    assert resp["error"]["code"] == -32602
+    assert "object" in resp["error"]["message"]
+
+    # The malformed line must not kill serve(): the following ping is
+    # still answered.
+    ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+    payload = (json.dumps(bad) + "\\n" + json.dumps(ping) + "\\n").encode()
+    stdout = io.BytesIO()
+    serve(io.BytesIO(payload), stdout)
+    lines = [json.loads(line) for line in
+             stdout.getvalue().decode().splitlines()]
+    assert len(lines) == 2, lines
+    assert lines[0]["id"] == 1 and lines[0]["error"]["code"] == -32602
+    assert lines[1]["id"] == 2 and lines[1]["result"] == {}
+""" + FOOTER,
 }
 
 
