@@ -563,7 +563,8 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
         os.chmod(path, 0o600)
     # keep only the latest 10 exports - an unbounded folder would repeat
     # the audit-growth problem it was meant to solve.
-    for old in sorted(directory.glob("audit_export_*.enc"))[:-10]:
+    for old in sorted(directory.glob("audit_export_*.enc"),
+                      key=lambda p: (p.stat().st_mtime_ns, p.name))[:-10]:
         old.unlink()
     return str(path)
 
@@ -593,7 +594,8 @@ def backup_database(conn: sqlite3.Connection, out_dir: str = None) -> str:
     conn.execute("VACUUM INTO ?", (str(path),))
     if os.name != "nt":
         os.chmod(path, 0o600)
-    for old in sorted(directory.glob("audit-*.db"))[:-10]:
+    for old in sorted(directory.glob("audit-*.db"),
+                      key=lambda p: (p.stat().st_mtime_ns, p.name))[:-10]:
         old.unlink()
     return str(path)
 
