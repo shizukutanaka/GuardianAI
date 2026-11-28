@@ -572,6 +572,11 @@ def backup_database(conn: sqlite3.Connection, out_dir: str = None) -> str:
 
     directory = Path(out_dir) if out_dir else data_dir() / "backups"
     directory.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
     stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
     path = directory / f"audit-{stamp}.db"
     suffix = 2

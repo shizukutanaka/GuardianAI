@@ -302,6 +302,35 @@ def test():
         conn.close()
 """ + FOOTER,
 
+    "backup_dir_perm": HEADER + """
+import stat, tempfile
+from pathlib import Path
+def test():
+    if os.name == 'nt':
+        return
+    from guardian_ai.db import init_database, audit_log, backup_database
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 't.db'))
+        audit_log(conn, 'general', 'backup dir permission check', 'result')
+
+        new_dir = os.path.join(td, 'fresh-backups')
+        path = backup_database(conn, out_dir=new_dir)
+        mode = stat.S_IMODE(os.stat(new_dir).st_mode)
+        assert mode == 0o700, oct(mode)
+        fmode = stat.S_IMODE(os.stat(path).st_mode)
+        assert fmode == 0o600, oct(fmode)
+
+        loose_dir = os.path.join(td, 'loose-backups')
+        os.makedirs(loose_dir)
+        os.chmod(loose_dir, 0o755)
+        path = backup_database(conn, out_dir=loose_dir)
+        mode = stat.S_IMODE(os.stat(loose_dir).st_mode)
+        assert mode == 0o700, oct(mode)
+        fmode = stat.S_IMODE(os.stat(path).st_mode)
+        assert fmode == 0o600, oct(fmode)
+        conn.close()
+""" + FOOTER,
+
     "db_perm": HEADER + """
 def test():
     import os, tempfile
