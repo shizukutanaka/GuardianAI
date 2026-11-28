@@ -408,6 +408,62 @@ def test():
         conn.close()
 """ + FOOTER,
 
+    "rotation_prune": HEADER + """
+def test():
+    import os, tempfile, time
+    from pathlib import Path
+    from guardian_ai.db import (audit_log, backup_database, export_audit,
+                                init_database)
+
+    def seed_rotation_files(directory, prefix, extension, obstruction):
+        directory.mkdir()
+        base_ns = time.time_ns() - 120 * 1_000_000_000
+        for i in range(11):
+            suffix = '' if i == 0 else f'_{i + 1}'
+            path = directory / f'{prefix}{suffix}{extension}'
+            path.write_text('placeholder', encoding='utf-8')
+            stamp = base_ns + i * 1_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+        blocker = directory / obstruction
+        blocker.mkdir()
+        old_stamp = base_ns - 1_000_000_000
+        os.utime(blocker, ns=(old_stamp, old_stamp))
+
+    def expected_names(prefix, extension, new_name):
+        return {new_name} | {
+            f'{prefix}_{i}{extension}' for i in range(3, 12)
+        }
+
+    def assert_rotation(directory, pattern, obstruction, expected):
+        names = {p.name for p in directory.glob(pattern) if p.is_file()}
+        assert len(names) == 10
+        assert names == expected
+        assert (directory / obstruction).is_dir()
+
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 't.db'))
+        audit_log(conn, 'general', 'rotation prune check', 'result')
+
+        export_dir = Path(td) / 'exports'
+        export_prefix = 'audit_export_20240101_000000'
+        export_blocker = 'audit_export_20230101_000000.enc'
+        seed_rotation_files(export_dir, export_prefix, '.enc', export_blocker)
+        new_export = Path(export_audit(conn, out_dir=str(export_dir)))
+        assert_rotation(
+            export_dir, 'audit_export_*.enc', export_blocker,
+            expected_names(export_prefix, '.enc', new_export.name))
+
+        backup_dir = Path(td) / 'backups'
+        backup_prefix = 'audit-20240101-000000'
+        backup_blocker = 'audit-20230101-000000.db'
+        seed_rotation_files(backup_dir, backup_prefix, '.db', backup_blocker)
+        new_backup = Path(backup_database(conn, out_dir=str(backup_dir)))
+        assert_rotation(
+            backup_dir, 'audit-*.db', backup_blocker,
+            expected_names(backup_prefix, '.db', new_backup.name))
+        conn.close()
+""" + FOOTER,
+
     "db_perm": HEADER + """
 def test():
     import os, tempfile
