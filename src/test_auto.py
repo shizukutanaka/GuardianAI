@@ -362,6 +362,52 @@ def test():
         conn.close()
 """ + FOOTER,
 
+    "rotation_order": HEADER + """
+def test():
+    import os, tempfile, time
+    from pathlib import Path
+    from guardian_ai.db import (audit_log, backup_database, export_audit,
+                                init_database)
+
+    def seed_rotation_files(directory, prefix, extension):
+        directory.mkdir()
+        base_ns = time.time_ns() - 120 * 1_000_000_000
+        for i in range(12):
+            suffix = '' if i == 0 else f'_{i + 1}'
+            path = directory / f'{prefix}{suffix}{extension}'
+            path.write_text('placeholder', encoding='utf-8')
+            stamp = base_ns + i * 1_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+
+    def expected_names(prefix, extension, new_name):
+        return {new_name} | {
+            f'{prefix}_{i}{extension}' for i in range(4, 13)
+        }
+
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 't.db'))
+        audit_log(conn, 'general', 'rotation order check', 'result')
+
+        export_dir = Path(td) / 'exports'
+        export_prefix = 'audit_export_20240101_000000'
+        seed_rotation_files(export_dir, export_prefix, '.enc')
+        new_export = Path(export_audit(conn, out_dir=str(export_dir)))
+        export_names = {p.name for p in export_dir.glob('audit_export_*.enc')}
+        assert len(export_names) == 10
+        assert export_names == expected_names(export_prefix, '.enc',
+                                              new_export.name)
+
+        backup_dir = Path(td) / 'backups'
+        backup_prefix = 'audit-20240101-000000'
+        seed_rotation_files(backup_dir, backup_prefix, '.db')
+        new_backup = Path(backup_database(conn, out_dir=str(backup_dir)))
+        backup_names = {p.name for p in backup_dir.glob('audit-*.db')}
+        assert len(backup_names) == 10
+        assert backup_names == expected_names(backup_prefix, '.db',
+                                              new_backup.name)
+        conn.close()
+""" + FOOTER,
+
     "db_perm": HEADER + """
 def test():
     import os, tempfile
