@@ -232,6 +232,37 @@ def test():
         conn.close()
 """ + FOOTER,
 
+    "export_dir": HEADER + """
+import stat
+def test():
+    import os, tempfile
+    if os.name == 'nt':
+        return
+    from guardian_ai.db import init_database, audit_log, export_audit
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 't.db'))
+        audit_log(conn, 'general', 'export dir permission check', 'result')
+
+        new_dir = os.path.join(td, 'missing', 'nested-exports')
+        path = export_audit(conn, out_dir=new_dir)
+        assert os.path.exists(path)
+        mode = stat.S_IMODE(os.stat(new_dir).st_mode)
+        assert mode == 0o700, oct(mode)
+        fmode = stat.S_IMODE(os.stat(path).st_mode)
+        assert fmode == 0o600, oct(fmode)
+
+        loose_dir = os.path.join(td, 'loose-exports')
+        os.makedirs(loose_dir)
+        os.chmod(loose_dir, 0o755)
+        path = export_audit(conn, out_dir=loose_dir)
+        assert os.path.exists(path)
+        mode = stat.S_IMODE(os.stat(loose_dir).st_mode)
+        assert mode == 0o700, oct(mode)
+        fmode = stat.S_IMODE(os.stat(path).st_mode)
+        assert fmode == 0o600, oct(fmode)
+        conn.close()
+""" + FOOTER,
+
     "export_collision": HEADER + """
 def test():
     import json, os, tempfile

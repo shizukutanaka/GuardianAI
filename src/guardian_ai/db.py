@@ -545,6 +545,13 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
     blob = Encryption().encrypt(payload)
 
     directory = Path(out_dir) if out_dir else Path(DB_PATH).parent
+    if out_dir:
+        directory.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
     stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
     path = directory / f"audit_export_{stamp}.enc"
     suffix = 2
