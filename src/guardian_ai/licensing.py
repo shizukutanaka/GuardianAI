@@ -51,6 +51,9 @@ def verify_license(path) -> dict:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception as e:
         return {"valid": False, "reason": f"cannot read license: {e}"}
+    if not isinstance(data, dict):
+        return {"valid": False,
+                "reason": "license file must contain a JSON object"}
     lic = data.get("license")
     sig_b64 = data.get("signature")
     if not isinstance(lic, dict) or not sig_b64:
@@ -75,8 +78,11 @@ def verify_license(path) -> dict:
                           f"'{lic.get('product')}', not {PRODUCT}"}
     expires = lic.get("expires")
     if expires:
+        if not isinstance(expires, str):
+            return {"valid": False,
+                    "reason": f"bad expires field: {expires!r}"}
         try:
-            end = datetime.fromisoformat(str(expires))
+            end = datetime.fromisoformat(expires)
             if end.tzinfo is None:
                 end = end.replace(tzinfo=timezone.utc)
             if datetime.now(timezone.utc) > end:
