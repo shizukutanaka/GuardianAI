@@ -71,6 +71,43 @@ def test():
                                       'complex': 'big-model'}
 """ + FOOTER,
 
+    "license_shape": HEADER + """
+def test():
+    import base64, json, tempfile
+    from pathlib import Path
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    from guardian_ai import licensing
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / 'broken.license'
+        for payload in ('[]', '"x"', '123', 'null'):
+            path.write_text(payload, encoding='utf-8')
+            result = licensing.verify_license(path)
+            assert result['valid'] is False
+            assert isinstance(result['reason'], str) and result['reason']
+
+        priv = Ed25519PrivateKey.generate()
+        old = licensing.PUBLIC_KEY_B64
+        licensing.PUBLIC_KEY_B64 = base64.b64encode(
+            priv.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw)).decode()
+        try:
+            body = {'product': 'GuardianAI', 'licensee': 'shape-test',
+                    'seats': 1, 'expires': 20200101, 'features': []}
+            path.write_text(json.dumps({
+                'license': body,
+                'signature': base64.b64encode(
+                    priv.sign(licensing._canonical(body))).decode(),
+            }), encoding='utf-8')
+            result = licensing.verify_license(path)
+            assert result['valid'] is False
+            assert 'expires' in result['reason']
+        finally:
+            licensing.PUBLIC_KEY_B64 = old
+""" + FOOTER,
+
     "agents": HEADER + """
 def test():
     from guardian_ai.router import Router
