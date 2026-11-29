@@ -38,6 +38,39 @@ def test():
     assert r.analyze('コードレビュー')['agent'] == 'developer'
 """ + FOOTER,
 
+    "router_config_shape": HEADER + """
+def test():
+    import tempfile
+    from pathlib import Path
+    from guardian_ai.router import RouterConfig
+
+    expected_defaults = {'simple': 'llama3:8b',
+                         'medium': 'llama3:8b',
+                         'complex': 'llama3:70b'}
+    broken_payloads = (
+        '[]',
+        '\"x\"',
+        '{\"model_selector\": []}',
+        '{\"model_selector\": {\"complexity\": \"abc\"}}',
+    )
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / 'model_selector.json'
+        for payload in broken_payloads:
+            path.write_text(payload, encoding='utf-8')
+            cfg = RouterConfig(path)
+            assert cfg.default_model == 'llama3:8b'
+            assert cfg.complexity_map == expected_defaults
+
+        path.write_text('{\"model_selector\": {\"default\": \"custom-model\", '
+                        '\"complexity\": {\"simple\": \"small-model\", '
+                        '\"complex\": \"big-model\"}}}', encoding='utf-8')
+        cfg = RouterConfig(path)
+        assert cfg.default_model == 'custom-model'
+        assert cfg.complexity_map == {'simple': 'small-model',
+                                      'medium': 'llama3:8b',
+                                      'complex': 'big-model'}
+""" + FOOTER,
+
     "agents": HEADER + """
 def test():
     from guardian_ai.router import Router

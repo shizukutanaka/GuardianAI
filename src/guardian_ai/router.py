@@ -30,11 +30,19 @@ class RouterConfig:
                                "complex": "llama3:70b"}
         path = Path(config_path) if config_path else _CONFIG_PATH
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))["model_selector"]
-            self.default_model = data.get("default", self.default_model)
-            self.complexity_map.update(data.get("complexity", {}))
-        except (OSError, KeyError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             pass  # no config file or malformed -> defaults are the truth
+        else:
+            if isinstance(data, dict):
+                selector = data.get("model_selector")
+                if isinstance(selector, dict):
+                    default = selector.get("default")
+                    if isinstance(default, str):
+                        self.default_model = default
+                    complexity = selector.get("complexity")
+                    if isinstance(complexity, dict):
+                        self.complexity_map.update(complexity)
 
     def select_model(self, complexity):
         return self.complexity_map.get(complexity, self.default_model)
