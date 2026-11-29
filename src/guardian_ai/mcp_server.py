@@ -219,7 +219,12 @@ def handle_message(msg):
     if is_notification or method.startswith("notifications/"):
         return None
     req_id = msg["id"]
-    params = msg.get("params") or {}
+    params = msg.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return _error(req_id, -32602,
+                      "invalid params: params must be an object")
 
     if method == "initialize":
         requested = params.get("protocolVersion")
