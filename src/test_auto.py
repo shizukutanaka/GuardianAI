@@ -876,6 +876,61 @@ def test():
     srv.shutdown()
 """ + FOOTER,
 
+    "webui_body_shape": HEADER + """
+import json, os, socket, tempfile, threading
+def test():
+    td = tempfile.mkdtemp()
+    os.environ['GUARDIANAI_DATA_DIR'] = td
+    from http.server import ThreadingHTTPServer
+    import guardian_ai.webui as w
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), w._Handler)
+    srv.router = __import__('guardian_ai.router', fromlist=['Router']).Router()
+    srv.executor = __import__('guardian_ai.executor', fromlist=['Executor']).Executor()
+    srv.token = 'test-tok'
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
+    def raw_post(path, body=b'', length=None):
+        if length is None:
+            length = str(len(body))
+        head = (f'POST {path} HTTP/1.1\\r\\n'
+                f'Host: 127.0.0.1:{port}\\r\\n'
+                'X-Token: test-tok\\r\\n'
+                'Content-Type: application/json\\r\\n'
+                f'Content-Length: {length}\\r\\n'
+                '\\r\\n').encode('ascii')
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+            sock.settimeout(5)
+            sock.sendall(head + body)
+            chunks = []
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    raise AssertionError('server did not respond')
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw = b''.join(chunks)
+        assert raw, 'server closed the connection without a response'
+        return int(raw.split(b' ', 2)[1]), raw
+    try:
+        # a non-numeric or negative Content-Length is a client error with
+        # a response - never an exception outside the handler or a silent close
+        assert raw_post('/api/request', length='abc')[0] == 400
+        assert raw_post('/api/request', length='-5')[0] == 400
+        # syntactically valid JSON is not automatically a valid API object
+        for body in (b'42', b'[1,2]', b'"x"', b'null'):
+            code, raw = raw_post('/api/request', body)
+            assert code == 400, (body, code, raw[:200])
+            assert b'request body must be a JSON object' in raw
+        # the normal object shape keeps working end-to-end
+        body = json.dumps({'text': 'server ERROR check'}).encode()
+        assert raw_post('/api/request', body)[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+""" + FOOTER,
+
     "ui_url_perm": HEADER + """
 def test():
     import stat, tempfile
