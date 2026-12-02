@@ -854,7 +854,14 @@ class _Handler(BaseHTTPRequestHandler):
         # Same reasoning as Origin: the body cap applies to EVERY POST,
         # not just /api/request - an unchecked rfile.read() on any path
         # is the same memory-exhaustion vector.
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            self._send(400, json.dumps({"error": "invalid content-length"}))
+            return
+        if length < 0:
+            self._send(400, json.dumps({"error": "invalid content-length"}))
+            return
         if length > 65536:
             self._send(413, json.dumps({"error": "body too large"}))
             return
@@ -947,6 +954,10 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(
                 self.rfile.read(length).decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                self._send(400, json.dumps(
+                    {"error": "request body must be a JSON object"}))
+                return
             text = str(payload.get("text", "")).strip()
             if not text:
                 self._send(400, json.dumps({"error": "empty request"}))
@@ -1003,6 +1014,10 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             payload = json.loads(
                 self.rfile.read(length).decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                self._send(400, json.dumps(
+                    {"error": "request body must be a JSON object"}))
+                return
             path = Path(str(payload.get("path", "")).strip())
             raw = Encryption().decrypt(path.read_text(encoding="utf-8"))
             try:
