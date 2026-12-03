@@ -42,7 +42,10 @@ class RouterConfig:
                         self.default_model = default
                     complexity = selector.get("complexity")
                     if isinstance(complexity, dict):
-                        self.complexity_map.update(complexity)
+                        self.complexity_map.update({
+                            key: value for key, value in complexity.items()
+                            if isinstance(value, str)
+                        })
 
     def select_model(self, complexity):
         return self.complexity_map.get(complexity, self.default_model)
