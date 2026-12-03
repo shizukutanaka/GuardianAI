@@ -52,6 +52,8 @@ def test():
         '\"x\"',
         '{\"model_selector\": []}',
         '{\"model_selector\": {\"complexity\": \"abc\"}}',
+        '{\"model_selector\": {\"complexity\": {\"simple\": 123, '
+        '\"medium\": null, \"complex\": {\"x\": 1}}}}',
     )
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / 'model_selector.json'
