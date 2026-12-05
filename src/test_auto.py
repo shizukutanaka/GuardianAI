@@ -243,6 +243,58 @@ def test():
         assert out['status'] == 'done' and out['llm_model'] is None
 """ + FOOTER,
 
+    "ollama_response_shape": HEADER + """
+def test():
+    import urllib.request
+    from guardian_ai.ollama_inference import OllamaClient
+
+    class FakeResponse:
+        def read(self):
+            return b'["x"]'
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    c = OllamaClient(timeout=1.0)
+    real_urlopen = urllib.request.urlopen
+    try:
+        urllib.request.urlopen = lambda req, timeout=0: FakeResponse()
+        assert c._get('/api/tags', 1.0) is None
+        assert c._post('/api/generate', {}, 1.0) is None
+        assert c.generate('prompt', 'model') is None
+        assert c.chat([{'role': 'user', 'content': 'x'}], 'model') is None
+    finally:
+        urllib.request.urlopen = real_urlopen
+
+    c._post = lambda path, payload, timeout: ['x']
+    assert c.generate('prompt', 'model') is None
+    assert c.chat([{'role': 'user', 'content': 'x'}], 'model') is None
+
+    c._get = lambda path, timeout: ['x']
+    assert c.models() == []
+    assert c.loaded() == []
+
+    c._get = lambda path, timeout: {'models': 'abc'}
+    assert c.models() == []
+    assert c.loaded() == []
+
+    def mixed_get(path, timeout):
+        if path == '/api/tags':
+            return {'models': ['bad', None, {'name': ''}, {'name': 123},
+                               {'name': 'good:1'}, {'name': 'other:2'}]}
+        if path == '/api/ps':
+            return {'models': ['bad', None, {'name': ''}, {'name': 123},
+                               {'name': 'loaded:1'}]}
+        return None
+
+    c._get = mixed_get
+    assert c.models() == ['good:1', 'other:2']
+    assert c.loaded() == ['loaded:1']
+    assert c.pick_model() == 'loaded:1'
+    assert c.pick_model('good:1') == 'good:1'
+""" + FOOTER,
+
     "chain": HEADER + """
 def test():
     import os, tempfile
