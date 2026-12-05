@@ -34,7 +34,8 @@ class OllamaClient:
         try:
             req = urllib.request.Request(self.host + path)
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - host is an operator-configured local daemon (localhost by default)
-                return json.loads(resp.read().decode())
+                data = json.loads(resp.read().decode())
+                return data if isinstance(data, dict) else None
         except (OSError, urllib.error.URLError, json.JSONDecodeError):
             return None
 
@@ -45,7 +46,8 @@ class OllamaClient:
                 self.host + path, data=body,
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - operator-configured local daemon
-                return json.loads(resp.read().decode())
+                data = json.loads(resp.read().decode())
+                return data if isinstance(data, dict) else None
         except (OSError, urllib.error.URLError, json.JSONDecodeError):
             return None
 
@@ -57,16 +59,30 @@ class OllamaClient:
 
     def models(self) -> List[str]:
         """Names of locally installed models ([] when unreachable)."""
-        data = self._get("/api/tags", self.timeout) or {}
-        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+        data = self._get("/api/tags", self.timeout)
+        if not isinstance(data, dict):
+            return []
+        models = data.get("models", [])
+        if not isinstance(models, list):
+            return []
+        return [m["name"] for m in models
+                if isinstance(m, dict) and isinstance(m.get("name"), str)
+                and m.get("name")]
 
     def loaded(self) -> List[str]:
         """Names of models currently resident in memory (/api/ps).
 
         Preferring a loaded model avoids a load/swap stall (like
         ollama-agent-router's loaded-state check)."""
-        data = self._get("/api/ps", self.timeout) or {}
-        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+        data = self._get("/api/ps", self.timeout)
+        if not isinstance(data, dict):
+            return []
+        models = data.get("models", [])
+        if not isinstance(models, list):
+            return []
+        return [m["name"] for m in models
+                if isinstance(m, dict) and isinstance(m.get("name"), str)
+                and m.get("name")]
 
     @staticmethod
     def _family(name: str) -> str:
@@ -106,7 +122,7 @@ class OllamaClient:
         if system:
             payload["system"] = system
         data = self._post("/api/generate", payload, timeout)
-        return data.get("response") if data else None
+        return data.get("response") if isinstance(data, dict) else None
 
     def chat(self, messages: List[Dict[str, str]], model: str,
              timeout: float = 60.0) -> Optional[str]:
@@ -114,7 +130,7 @@ class OllamaClient:
         data = self._post("/api/chat",
                           {"model": model, "messages": messages, "stream": False},
                           timeout)
-        if data and isinstance(data.get("message"), dict):
+        if isinstance(data, dict) and isinstance(data.get("message"), dict):
             return data["message"].get("content")
         return None
 
