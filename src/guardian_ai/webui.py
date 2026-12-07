@@ -891,20 +891,10 @@ class _Handler(BaseHTTPRequestHandler):
             # ONLY outbound call: user-invoked (button), read-only,
             # sends nothing. No auto-update without signature checks.
             # GUARDIANAI_NO_NETWORK hard-cuts it for air-gapped installs.
-            from guardian_ai.paths import env
-            _nn = env("NO_NETWORK")
-            if not _nn:
-                try:
-                    from guardian_ai.paths import data_dir
-                    _nn = (json.loads(
-                        (data_dir() / "config.json").read_text(
-                            "utf-8")).get("no_network")
-                           in ("on", "1", True))
-                except Exception:
-                    _nn = False
-            if _nn:
-                self._send(403, json.dumps(
-                    {"error": "outbound calls disabled (no_network)"}))
+            from guardian_ai.config_store import outbound_block_reason
+            blocked = outbound_block_reason()
+            if blocked:
+                self._send(403, json.dumps({"error": blocked}))
                 return
             try:
                 import urllib.request

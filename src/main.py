@@ -183,8 +183,21 @@ _CLI_STR["ja"]["help"] = """コマンド:
 """
 
 
+_CONFIG_WARNED = None
+
+
+def _warn_config_once(error: str) -> None:
+    """Corrupt preferences must be visible, but JSON stdout stays pure."""
+    global _CONFIG_WARNED
+    if error != _CONFIG_WARNED:
+        print(f"WARNING: config.json is unreadable ({error})",
+              file=sys.stderr)
+        _CONFIG_WARNED = error
+
+
 def _cli_lang(argv) -> str:
     """GUARDIANAI_LANG env -> '--lang xx' -> config.json -> OS locale."""
+    from guardian_ai.config_store import read_config
     from guardian_ai.paths import env
     lang = env("LANG")
     if "--lang" in argv:
@@ -192,14 +205,11 @@ def _cli_lang(argv) -> str:
         if i + 1 < len(argv):
             lang = argv[i + 1]
     if not lang:
-        try:
-            import json as _json
-            from guardian_ai.paths import data_dir
-            cfg = _json.loads(
-                (data_dir() / "config.json").read_text("utf-8"))
-            lang = cfg.get("lang", "")
-        except Exception:
-            lang = ""
+        cfg = read_config()
+        if cfg["error"]:
+            _warn_config_once(cfg["error"])
+        else:
+            lang = cfg["data"].get("lang", "")
     if not lang:
         import locale
         lang = (locale.getlocale()[0] or "")[:2]
@@ -243,19 +253,14 @@ def _write_config(**kv) -> None:
             pass
 
 
+def _outbound_block_reason():
+    from guardian_ai.config_store import outbound_block_reason
+    return outbound_block_reason()
+
+
 def _is_no_network() -> bool:
     """env var OR persisted config - either can air-gap the install."""
-    from guardian_ai.paths import env
-    if env("NO_NETWORK"):
-        return True
-    try:
-        import json as _json
-        from guardian_ai.paths import data_dir
-        cfg = _json.loads(
-            (data_dir() / "config.json").read_text("utf-8"))
-        return cfg.get("no_network") in ("on", "1", True)
-    except Exception:
-        return False
+    return _outbound_block_reason() is not None
 
 
 def show_history(conn, limit: int = 10) -> None:
@@ -613,11 +618,10 @@ def main() -> None:
                 # the USER reviews and submits.
                 # GUARDIANAI_NO_NETWORK closes this too.
                 import json as _json
-                if _is_no_network():
-                    print(_json.dumps({"error": "outbound calls disabled "
-                                               "(no_network)"})
-                          if cmd.endswith("--json")
-                          else "outbound calls disabled (no_network)")
+                blocked = _outbound_block_reason()
+                if blocked:
+                    print(_json.dumps({"error": blocked})
+                          if cmd.endswith("--json") else blocked)
                     continue
                 import platform
                 import urllib.parse
@@ -657,22 +661,26 @@ def main() -> None:
                 import json as _json
                 parts = cmd.split()
                 if len(parts) == 1 or parts[1] == "--json":
-                    try:
-                        from guardian_ai.paths import data_dir
-                        cfg = _json.loads(
-                            (data_dir() / "config.json")
-                            .read_text("utf-8"))
-                    except Exception:
-                        cfg = {}
+                    from guardian_ai.config_store import read_config
+                    state = read_config()
+                    cfg = state["data"]
+                    error = (f"config.json is unreadable: {state['error']}"
+                             if state["error"] else None)
                     if cmd.endswith("--json"):
-                        print(_json.dumps(cfg, ensure_ascii=False))
+                        print(_json.dumps(
+                            {"error": error, "config": {}} if error else cfg,
+                            ensure_ascii=False))
+                    elif error:
+                        print(error + " - saved preferences are not applied")
                     else:
                         print(_json.dumps(cfg, ensure_ascii=False,
                                           indent=2)
                               if cfg else "(no config set)")
                     continue
-                if len(parts) == 3 and parts[1] in (
-                        "lang", "no_network"):
+                valid_values = {"lang": ("ja", "en"),
+                                "no_network": ("on", "off")}
+                if (len(parts) == 3 and parts[1] in valid_values
+                        and parts[2] in valid_values[parts[1]]):
                     _write_config(**{parts[1]: parts[2]})
                     print(f"saved {parts[1]}={parts[2]} to config.json")
                 else:
@@ -686,10 +694,10 @@ def main() -> None:
                 # downgrade/spoofing channel (fail-closed by design).
                 # GUARDIANAI_NO_NETWORK hard-cuts it for air-gapped sites.
                 import json as _json
-                if _is_no_network():
-                    msg = "outbound calls disabled (no_network)"
-                    print(_json.dumps({"error": msg})
-                          if cmd.endswith("--json") else msg)
+                blocked = _outbound_block_reason()
+                if blocked:
+                    print(_json.dumps({"error": blocked})
+                          if cmd.endswith("--json") else blocked)
                     continue
                 import json as _json
                 import urllib.request

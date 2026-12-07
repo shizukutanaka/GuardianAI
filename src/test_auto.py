@@ -696,6 +696,64 @@ def test():
         assert stat.S_IMODE(os.stat(cfg_path).st_mode) == 0o600
 """ + FOOTER,
 
+    "config_corrupt_fail_closed": HEADER + """
+def test():
+    # A corrupted persisted config is not 'no preference set': the
+    # air-gap bit may have been lost, so outbound commands must fail
+    # closed and the config surface must report the corruption.
+    import json, subprocess, sys, tempfile
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    main_py = root / 'src' / 'main.py'
+    for payload in ('{not json', '[]', '{"no_network": []}',
+                    '{"lang": "fr"}'):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, 'config.json').write_text(payload, encoding='utf-8')
+            env = os.environ.copy()
+            env['GUARDIANAI_DATA_DIR'] = td
+            env.pop('GUARDIANAI_NO_NETWORK', None)
+            env.pop('SHIELDAI_NO_NETWORK', None)
+            for args in (('update', '--json'), ('report', '--json')):
+                p = subprocess.run(
+                    [sys.executable, str(main_py), *args], cwd=root,
+                    env=env, capture_output=True, text=True, timeout=30)
+                assert p.returncode == 0, p.stderr
+                body = json.loads(p.stdout)
+                assert 'error' in body, body
+                assert 'config.json' in body['error'], body
+            p = subprocess.run(
+                [sys.executable, str(main_py), 'config', '--json'],
+                cwd=root, env=env, capture_output=True, text=True,
+                timeout=30)
+            assert p.returncode == 0, p.stderr
+            body = json.loads(p.stdout)
+            assert 'error' in body, body
+            assert 'config' in body, body
+
+    # A valid air-gap preference still blocks outbound commands.
+    with tempfile.TemporaryDirectory() as td:
+        Path(td, 'config.json').write_text(
+            '{"no_network": "on"}', encoding='utf-8')
+        env = os.environ.copy()
+        env['GUARDIANAI_DATA_DIR'] = td
+        env.pop('GUARDIANAI_NO_NETWORK', None)
+        p = subprocess.run(
+            [sys.executable, str(main_py), 'update', '--json'],
+            cwd=root, env=env, capture_output=True, text=True, timeout=30)
+        body = json.loads(p.stdout)
+        assert body['error'] == 'outbound calls disabled (no_network)'
+        for args in (('config', 'no_network', 'yes'),
+                     ('config', 'lang', 'fr')):
+            p = subprocess.run(
+                [sys.executable, str(main_py), *args], cwd=root,
+                env=env, capture_output=True, text=True, timeout=30)
+            assert p.returncode == 0, p.stderr
+            assert p.stdout.startswith('usage:'), p.stdout
+            assert json.loads(Path(td, 'config.json').read_text(
+                encoding='utf-8')) == {'no_network': 'on'}
+""" + FOOTER,
+
     "kms": HEADER + """
 def test():
     import tempfile
@@ -916,6 +974,18 @@ def test():
         assert False, 'wrong-token request must 401'
     except urllib.error.HTTPError as e:
         assert e.code == 401
+    from pathlib import Path
+    Path(td, 'config.json').write_text('{not json', encoding='utf-8')
+    upd = urllib.request.Request(
+        base + '/api/update', data=b'', headers={'X-Token': 'test-tok'},
+        method='POST')
+    try:
+        urllib.request.urlopen(upd, timeout=10)  # nosec B310 - localhost test server
+        assert False, 'corrupt config must fail closed before outbound update'
+    except urllib.error.HTTPError as e:
+        assert e.code == 403
+        err = json.loads(e.read())
+        assert 'config.json' in err['error'], err
     s = get('/api/status')
     assert 'audit_entries' in s and 'chain' in s
     assert get('/api/verify')['ok'] is True
