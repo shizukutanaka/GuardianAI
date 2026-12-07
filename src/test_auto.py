@@ -1417,6 +1417,63 @@ def test():
         shutil.rmtree(key_td, ignore_errors=True)
 """ + FOOTER,
 
+    "audit_key_rotation_notice": HEADER + """
+def test():
+    import json, tempfile
+    from pathlib import Path
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai.db import (init_database, audit_log,
+                                        verify_audit_chain)
+            from guardian_ai.kms import key_reinitialization
+
+            conn = init_database()
+            audit_log(conn, 'general', 'request', 'result')
+            assert verify_audit_chain(conn)['ok'] is True
+            assert key_reinitialization('audit_chain') is None
+            conn.close()
+
+            key_dir = Path(td) / '.shield_keys'
+            key_path = key_dir / 'audit_chain.key'
+            backup_path = key_dir / 'audit_chain.key.backup'
+            marker_path = key_dir / 'audit_chain.key.reinitialized'
+            corrupt = b'corrupt key material'
+            key_path.write_bytes(corrupt)
+
+            conn = init_database()
+            v = verify_audit_chain(conn)
+            conn.close()
+            assert v['ok'] is False and v['broken_at'] == 1
+            assert v['key_reinitialized'] is True
+            assert v['key_backup_file'] == 'audit_chain.key.backup'
+            assert Path(v['key_backup_path']).read_bytes() == corrupt
+            assert isinstance(v.get('key_reinitialized_at'), str)
+            assert 'audit_chain key reinitialization is recorded' in v['reason']
+            assert 'may be caused by the key replacement' in v['reason']
+            payload = json.loads(marker_path.read_text(encoding='utf-8'))
+            assert payload['service'] == 'audit_chain'
+            assert payload['reason'] == 'key file unreadable or invalid'
+            assert payload['backup_file'] == 'audit_chain.key.backup'
+            assert backup_path.read_bytes() == corrupt
+
+            marker_path.unlink()
+            conn = init_database()
+            legacy_shape = verify_audit_chain(conn)
+            conn.close()
+            assert legacy_shape['key_reinitialized'] is True
+            assert 'key_reinitialized_at' not in legacy_shape
+            assert 'backup: audit_chain.key.backup' in legacy_shape['reason']
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
