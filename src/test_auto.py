@@ -324,6 +324,88 @@ def test():
         conn.close()
 """ + FOOTER,  # nosec B608 - template has literal SQL for trigger tests, no interpolation
 
+    "chain_concurrent_append": HEADER + """
+def test():
+    import base64, os, sqlite3, subprocess, sys, tempfile, time
+    from pathlib import Path
+    from guardian_ai.db import init_database, verify_audit_chain
+
+    key = base64.b64encode(b'K' * 32).decode()
+    saved_key = os.environ.get('GUARDIANAI_KEY_AUDIT_CHAIN')
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    child = '''
+import os, sqlite3, sys, time
+sys.path.insert(0, os.environ["SRC"])
+import guardian_ai.db as db
+path, ready = sys.argv[1], sys.argv[2]
+conn = sqlite3.connect(path)
+real_chain_hash = db._chain_hash
+first = [True]
+def slow_chain_hash(prev, *args):
+    h = real_chain_hash(prev, *args)
+    if first[0]:
+        first[0] = False
+        time.sleep(0.2)
+    return h
+db._chain_hash = slow_chain_hash
+while not os.path.exists(ready):
+    time.sleep(0.0005)
+for i in range(3):
+    db.audit_log(conn, "general",
+                 os.environ["TOKEN"] + "-req-" + str(i), "res")
+conn.close()
+'''
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            path = os.path.join(td, 'race.db')
+            init_database(path).close()
+            ready = os.path.join(td, 'ready')
+            src = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            env = os.environ.copy()
+            env['SRC'] = src
+            env['PYTHONPATH'] = src
+            procs = []
+            for n in range(3):
+                child_env = env.copy()
+                child_env['TOKEN'] = f'worker{n}'
+                procs.append(subprocess.Popen(
+                    [sys.executable, '-c', child, path, ready],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    env=child_env))
+            time.sleep(0.15)
+            Path(ready).write_text('go', encoding='utf-8')
+            errors = []
+            for proc in procs:
+                _, err = proc.communicate(timeout=20)
+                if proc.returncode:
+                    errors.append(err.decode('utf-8', 'replace')[-500:])
+            assert not errors, errors
+            conn = sqlite3.connect(path)
+            try:
+                rows = conn.execute(
+                    'SELECT COUNT(*) FROM audit_logs').fetchone()[0]
+                state = conn.execute(
+                    'SELECT row_count FROM chain_state WHERE id=1').fetchone()[0]
+                result = verify_audit_chain(conn)
+            finally:
+                conn.close()
+            assert rows == 9
+            assert state == 9
+            assert result['ok'] is True, result
+    finally:
+        if saved_key is None:
+            os.environ.pop('GUARDIANAI_KEY_AUDIT_CHAIN', None)
+        else:
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = saved_key
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "export": HEADER + """
 def test():
     import os, tempfile

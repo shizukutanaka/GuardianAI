@@ -384,25 +384,31 @@ def audit_log(conn: sqlite3.Connection, agent: str, request: str,
     critical section: two concurrent writers (e.g. ThreadingHTTPServer
     request threads, each with its own connection) would otherwise chain
     off the same prev head and fork the chain - which verify then reports
-    as 'broken' even though nobody tampered. The lock serialises the
-    append in-process (the DB is one file, so that is the correct scope)."""
+    as 'broken' even though nobody tampered. The lock serialises threads
+    in-process; BEGIN IMMEDIATE serialises writers across CLI/UI processes
+    before the head is read."""
     with _chain_lock:
-        prev_row = conn.execute(
-            "SELECT chain_hash FROM audit_logs ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        prev = prev_row[0] if prev_row and prev_row[0] else ""
-        ts = conn.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
-        h = _chain_hash(prev, agent, request, result, ts)
-        cur = conn.execute(
-            "INSERT INTO audit_logs (agent, request, result, timestamp, "
-            "latency_ms, chain_hash) VALUES (?, ?, ?, ?, ?, ?)",
-            (agent, request, result, ts, latency_ms, h))
-        # one transaction: the row insert + chain_state update commit
-        # together, so a crash can never leave a committed row beside a
-        # stale state (which would read as 'tail deleted' - a false
-        # tamper report).
-        _update_chain_state(conn, commit=False)
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            prev_row = conn.execute(
+                "SELECT chain_hash FROM audit_logs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            prev = prev_row[0] if prev_row and prev_row[0] else ""
+            ts = conn.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+            h = _chain_hash(prev, agent, request, result, ts)
+            cur = conn.execute(
+                "INSERT INTO audit_logs (agent, request, result, timestamp, "
+                "latency_ms, chain_hash) VALUES (?, ?, ?, ?, ?, ?)",
+                (agent, request, result, ts, latency_ms, h))
+            # one transaction: the row insert + chain_state update commit
+            # together, so a crash can never leave a committed row beside a
+            # stale state (which would read as 'tail deleted' - a false
+            # tamper report).
+            _update_chain_state(conn, commit=False)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         return cur.lastrowid
 
 
