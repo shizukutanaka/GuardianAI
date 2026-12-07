@@ -177,33 +177,25 @@ def doctor_checks(conn, executor) -> List[Dict[str, Any]]:
     # GUARDIANAI_NO_NETWORK env var or config.json's no_network=on both
     # block the only outbound call - a doctor report should surface
     # either so 'update doesn't work' is explained, not a mystery.
-    from guardian_ai.paths import env
-    _nn = env("NO_NETWORK")
-    if not _nn:
-        try:
-            import json as _json
-            from guardian_ai.paths import data_dir
-            _nn = (_json.loads(
-                (data_dir() / "config.json").read_text("utf-8"))
-                .get("no_network") in ("on", "1", True))
-        except Exception:
-            _nn = False
-    _app("network", True,
-         "air-gapped (no_network)"
-         if _nn else "local-only (update check is user-invoked)")
-    # a corrupt config.json is silently ignored - the user's settings
-    # just don't apply. Surface it instead of falling back quietly.
-    try:
-        from guardian_ai.paths import data_dir
-        cfg_path = data_dir() / "config.json"
-        if cfg_path.exists():
-            import json as _json
-            _json.loads(cfg_path.read_text("utf-8"))
-            _app("config", True, "readable")
-        else:
-            _app("config", True, "defaults (no config.json)")
-    except Exception as e:
-        _app("config", False, f"unreadable - ignored: {e}")
+    from guardian_ai.config_store import (NO_NETWORK_MESSAGE,
+                                          outbound_block_reason, read_config)
+    blocked = outbound_block_reason()
+    if not blocked:
+        detail = "local-only (update check is user-invoked)"
+    elif blocked == NO_NETWORK_MESSAGE:
+        detail = "air-gapped (no_network)"
+    else:
+        detail = blocked
+    _app("network", True, detail)
+    # a corrupt config.json must not be silently ignored or treated as
+    # an empty preference file.
+    cfg = read_config()
+    if cfg["error"]:
+        _app("config", False, f"unreadable: {cfg['error']}")
+    elif cfg["exists"]:
+        _app("config", True, "readable")
+    else:
+        _app("config", True, "defaults (no config.json)")
     return checks
 
 
