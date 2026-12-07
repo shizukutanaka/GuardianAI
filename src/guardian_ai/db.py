@@ -406,6 +406,34 @@ def audit_log(conn: sqlite3.Connection, agent: str, request: str,
         return cur.lastrowid
 
 
+def _with_key_reinitialization_notice(result: dict) -> dict:
+    if result.get("ok"):
+        return result
+    from guardian_ai.kms import key_reinitialization
+    notice = key_reinitialization("audit_chain")
+    if not notice:
+        return result
+    result["key_reinitialized"] = True
+    if notice.get("reinitialized_at"):
+        result["key_reinitialized_at"] = notice["reinitialized_at"]
+    if notice.get("backup_file"):
+        result["key_backup_file"] = notice["backup_file"]
+    if notice.get("backup_path"):
+        result["key_backup_path"] = notice["backup_path"]
+    evidence = []
+    if notice.get("backup_file"):
+        evidence.append(f"backup: {notice['backup_file']}")
+    if notice.get("marker_file"):
+        evidence.append(f"record: {notice['marker_file']}")
+    detail = "audit_chain key reinitialization is recorded"
+    if evidence:
+        detail += " (" + ", ".join(evidence) + ")"
+    result["reason"] = (
+        f"{result.get('reason')}; {detail} - the verification failure "
+        "may be caused by the key replacement")
+    return result
+
+
 def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     """Recompute the whole chain + the authenticated head. Returns
     {'ok': bool, 'broken_at': id|None}. The chain_state check catches
@@ -417,11 +445,13 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     prev = ""
     for rid, agent, req, res, ts, stored in rows:
         if stored is None:
-            return {"ok": False, "broken_at": rid, "reason": "missing chain_hash"}
+            return _with_key_reinitialization_notice(
+                {"ok": False, "broken_at": rid, "reason": "missing chain_hash"})
         expect = _chain_hash(prev, agent, req, res, ts)
         if expect != stored:
-            return {"ok": False, "broken_at": rid,
-                    "reason": "row content or chain_hash was modified"}
+            return _with_key_reinitialization_notice(
+                {"ok": False, "broken_at": rid,
+                 "reason": "row content or chain_hash was modified"})
         prev = stored
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
@@ -430,16 +460,19 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     # an empty database. Otherwise deleting every row plus the state would
     # look identical to a never-used install.
     if not state:
-        return {"ok": False, "broken_at": None,
-                "reason": "chain_state missing - possible tamper"}
+        return _with_key_reinitialization_notice(
+            {"ok": False, "broken_at": None,
+             "reason": "chain_state missing - possible tamper"})
     if state:
         scount, shead, shmac = state
         if shmac != _state_hmac(scount, shead):
-            return {"ok": False, "broken_at": None,
-                    "reason": "chain_state signature invalid"}
+            return _with_key_reinitialization_notice(
+                {"ok": False, "broken_at": None,
+                 "reason": "chain_state signature invalid"})
         if scount != len(rows) or shead != (prev or ""):
-            return {"ok": False, "broken_at": None,
-                    "reason": "tail rows deleted or head replaced"}
+            return _with_key_reinitialization_notice(
+                {"ok": False, "broken_at": None,
+                 "reason": "tail rows deleted or head replaced"})
     # The append-only layer is enforcement, not content - verify it is
     # actually present (an attacker could DROP the triggers while the
     # chain stays intact, so reporting its presence is honest).
@@ -450,10 +483,11 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     # or unsigned inserts after signing began) are detected here too,
     # so a fabricated 'done' record is not mistaken for real work.
     bad = _forged_work_records(conn)
-    return {"ok": bad == 0, "broken_at": None, "entries": len(rows),
-            "triggers_missing": missing, "forged_tasks": bad,
-            "reason": f"{bad} forged work-record row(s) - invalid "
-                      "signature" if bad else None}
+    return _with_key_reinitialization_notice(
+        {"ok": bad == 0, "broken_at": None, "entries": len(rows),
+         "triggers_missing": missing, "forged_tasks": bad,
+         "reason": f"{bad} forged work-record row(s) - invalid "
+                   "signature" if bad else None})
 
 
 def _forged_work_records(conn: sqlite3.Connection) -> int:

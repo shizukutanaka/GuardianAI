@@ -13,8 +13,10 @@ If no key exists, a fresh 32-byte key is generated and persisted.
 """
 import base64
 import binascii
+import json
 import os
 import secrets
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -25,6 +27,37 @@ _KEY_BYTES = 32
 
 def _key_dir() -> Path:
     return data_dir() / ".shield_keys"
+
+
+def _safe_name(service_name: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in service_name)
+
+
+def _key_path(service_name: str) -> Path:
+    return _key_dir() / f"{_safe_name(service_name)}.key"
+
+
+def key_reinitialization(service_name: str) -> Optional[dict]:
+    path = _key_path(service_name)
+    backup = path.with_name(path.name + ".backup")
+    marker = path.with_name(path.name + ".reinitialized")
+    if not backup.exists() and not marker.exists():
+        return None
+    recorded_at = None
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(
+                payload.get("reinitialized_at"), str):
+            recorded_at = payload["reinitialized_at"]
+    except (OSError, ValueError):
+        pass
+    return {
+        "reinitialized_at": recorded_at,
+        "backup_file": backup.name if backup.exists() else None,
+        "backup_path": str(backup) if backup.exists() else None,
+        "marker_file": marker.name if marker.exists() else None,
+        "marker_path": str(marker) if marker.exists() else None,
+    }
 
 
 def _env_key(service_name: str) -> Optional[bytes]:
@@ -111,8 +144,8 @@ def get_key(service_name: str) -> bytes:
     if key:
         return key
 
-    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in service_name)
-    path = _key_dir() / f"{safe_name}.key"
+    path = _key_path(service_name)
+    had_key_file = path.exists()
     key = _read_key_file(path)
     if key is None:
         # Losing the old key permanently destroys access to encrypted
@@ -127,6 +160,24 @@ def get_key(service_name: str) -> bytes:
                     os.chmod(backup, 0o600)
         except Exception:
             pass
+        if had_key_file:
+            try:
+                marker = path.with_name(path.name + ".reinitialized")
+                payload = {
+                    "service": service_name,
+                    "reinitialized_at": datetime.now(timezone.utc)
+                    .isoformat().replace("+00:00", "Z"),
+                    "reason": "key file unreadable or invalid",
+                }
+                backup = path.with_name(path.name + ".backup")
+                if backup.exists():
+                    payload["backup_file"] = backup.name
+                marker.write_text(json.dumps(payload, sort_keys=True) + "\n",
+                                  encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(marker, 0o600)
+            except OSError:
+                pass
         key = secrets.token_bytes(_KEY_BYTES)
         try:
             _write_key_file(path, key)
@@ -135,4 +186,4 @@ def get_key(service_name: str) -> bytes:
     return key
 
 
-__all__ = ["get_key"]
+__all__ = ["get_key", "key_reinitialization"]
