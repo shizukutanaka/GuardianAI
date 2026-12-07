@@ -27,6 +27,30 @@ AGENTS = [
 ]
 
 
+def _is_pre_chain_state_db(conn: sqlite3.Connection) -> bool:
+    """True only for the shapes a database could legitimately have before
+    chain_state/HMAC existed: empty, completely unhashed, or an intact
+    legacy bare-sha256 chain. Mixed or already-HMAC-shaped rows are not a
+    migration input - re-signing those at startup would make init a
+    signing oracle for rewritten data."""
+    rows = conn.execute(
+        "SELECT agent, request, result, timestamp, chain_hash "
+        "FROM audit_logs ORDER BY id").fetchall()
+    if not rows:
+        return True
+    hashes = [stored for _, _, _, _, stored in rows]
+    if all(stored is None for stored in hashes):
+        return True
+    if any(stored is None for stored in hashes):
+        return False
+    prev = ""
+    for agent, req, res, ts, stored in rows:
+        if stored != _legacy_chain_hash(prev, agent, req, res, ts):
+            return False
+        prev = stored
+    return True
+
+
 def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     """Initialize schema, seed agents, and return an open connection."""
     # check_same_thread=False lets the web UI pool connections across
@@ -60,6 +84,15 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     """)
 
     _migrate_chain_hash(conn)
+    # chain_state was introduced together with the HMAC chain. Its absence
+    # is a legitimate migration only when the audit rows still have a
+    # pre-HMAC shape; after that, init must never re-sign or re-anchor a
+    # broken database (doing so would erase the evidence it verifies).
+    chain_state_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='chain_state'").fetchone() is not None
+    legacy_migration = (not chain_state_exists
+                        and _is_pre_chain_state_db(conn))
     # append-only triggers are dropped at init start so migrations can
     # still write (re-signed below); they are re-created at init end.
     conn.execute("DROP TRIGGER IF EXISTS audit_no_update")
@@ -101,9 +134,10 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     c.executemany(
         "INSERT OR IGNORE INTO agents (name, model) VALUES (?, ?)", AGENTS)
 
-    _resign_legacy_chain(conn)
-    _backfill_chain(conn)
-    _resync_chain_state(conn)
+    if legacy_migration:
+        _resign_legacy_chain(conn)
+        _backfill_chain(conn)
+        _bootstrap_chain_state(conn)
     # append-only layer: block UPDATE/DELETE on audit_logs. Stops naive
     # edits and bugs (an attacker who owns the file can drop triggers,
     # which is why the keyed chain below is the real integrity check).
@@ -288,9 +322,15 @@ def _update_chain_state(conn: sqlite3.Connection,
         conn.commit()
 
 
-def _resync_chain_state(conn: sqlite3.Connection) -> None:
-    """Create or repair chain_state from intact rows (init-time)."""
-    _update_chain_state(conn)
+def _bootstrap_chain_state(conn: sqlite3.Connection) -> None:
+    """Create chain_state once for a fresh/pre-HMAC database. Unlike the
+    old init-time resync this never repairs or overwrites an existing
+    anchor: a mismatched or missing anchor is evidence for verify, not
+    input to be normalised away."""
+    exists = conn.execute(
+        "SELECT 1 FROM chain_state WHERE id = 1").fetchone()
+    if not exists:
+        _update_chain_state(conn)
 
 
 _chain_lock = threading.Lock()
