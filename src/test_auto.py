@@ -1199,6 +1199,154 @@ def test():
     assert by_id[8]["result"]["isError"] is True
 """ + FOOTER,
 
+    "chain_migration_guard": HEADER + """
+def test():
+    import shutil, sqlite3, tempfile
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _legacy_chain_hash)
+
+    # Keep the KMS key stable inside this test without touching the
+    # developer's real data directory.
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    key_td = tempfile.mkdtemp()
+    os.environ['GUARDIANAI_DATA_DIR'] = key_td
+    try:
+        # Restarting after a tail deletion must not re-sign the truncated
+        # chain as the new truth - init is a loader, not a repair oracle.
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 't.db')
+            conn = init_database(path)
+            for i in range(3):
+                audit_log(conn, 'general', f'req{i}', f'res{i}')
+            conn.execute('DROP TRIGGER IF EXISTS audit_no_delete')
+            conn.execute('DELETE FROM audit_logs WHERE id=3')
+            conn.commit()
+            conn.close()
+
+            conn = init_database(path)
+            state = conn.execute(
+                'SELECT row_count FROM chain_state WHERE id=1').fetchone()
+            assert state[0] == 3, state
+            v = verify_audit_chain(conn)
+            assert v['ok'] is False
+            assert 'tail rows deleted' in v['reason']
+            conn.close()
+
+        # Clearing signatures must not let a rewrite be re-signed at the
+        # next startup either.
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 't.db')
+            conn = init_database(path)
+            for i in range(3):
+                audit_log(conn, 'general', f'req{i}', f'res{i}')
+            conn.execute('DROP TRIGGER IF EXISTS audit_no_update')
+            conn.execute("UPDATE audit_logs SET result='forged', chain_hash=NULL")
+            conn.commit()
+            conn.close()
+
+            conn = init_database(path)
+            nulls = conn.execute(
+                'SELECT COUNT(*) FROM audit_logs WHERE chain_hash IS NULL'
+            ).fetchone()[0]
+            assert nulls == 3, nulls
+            v = verify_audit_chain(conn)
+            assert v['ok'] is False
+            assert v['broken_at'] == 1
+            conn.close()
+
+        # Dropping chain_state and rewriting the rows into the legacy
+        # unhashed shape must not turn init back into a signing oracle:
+        # the per-database migration marker outside the DB records that
+        # this path already completed its trust-on-first-use migration.
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 't.db')
+            conn = init_database(path)
+            for i in range(3):
+                audit_log(conn, 'general', f'req{i}', f'res{i}')
+            conn.execute('DROP TRIGGER IF EXISTS audit_no_update')
+            conn.execute("UPDATE audit_logs SET result='forged', chain_hash=NULL")
+            conn.execute('DROP TABLE chain_state')
+            conn.commit()
+            conn.close()
+
+            conn = init_database(path)
+            nulls = conn.execute(
+                'SELECT COUNT(*) FROM audit_logs WHERE chain_hash IS NULL'
+            ).fetchone()[0]
+            assert nulls == 3, nulls
+            v = verify_audit_chain(conn)
+            assert v['ok'] is False
+            assert v['broken_at'] == 1
+            conn.close()
+
+        # Deleting every row plus chain_state must not look like a fresh,
+        # empty install after restart.
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 't.db')
+            conn = init_database(path)
+            for i in range(2):
+                audit_log(conn, 'general', f'req{i}', f'res{i}')
+            conn.execute('DROP TRIGGER IF EXISTS audit_no_delete')
+            conn.execute('DELETE FROM audit_logs')
+            conn.execute('DROP TABLE chain_state')
+            conn.commit()
+            conn.close()
+
+            conn = init_database(path)
+            count = conn.execute('SELECT COUNT(*) FROM audit_logs').fetchone()[0]
+            assert count == 0
+            v = verify_audit_chain(conn)
+            assert v['ok'] is False
+            assert 'chain_state missing' in v['reason']
+            conn.close()
+
+        # A genuine pre-HMAC database still migrates: its intact legacy
+        # sha256 chain is the documented trust-on-first-use baseline.
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 'legacy.db')
+            legacy = sqlite3.connect(path)
+            legacy.execute('''CREATE TABLE agents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                model TEXT NOT NULL,
+                complexity TEXT DEFAULT 'medium',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP)''')
+            legacy.execute('''CREATE TABLE audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL,
+                request TEXT NOT NULL,
+                result TEXT NOT NULL,
+                timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+                chain_hash TEXT,
+                FOREIGN KEY (agent) REFERENCES agents (name))''')
+            legacy.execute(
+                "INSERT INTO agents (name, model) VALUES ('general', 'llama3:8b')")
+            prev = ''
+            for i in range(2):
+                ts = f'2024-01-01 00:00:0{i}'
+                h = _legacy_chain_hash(prev, 'general', f'old{i}',
+                                       f'result{i}', ts)
+                legacy.execute(
+                    'INSERT INTO audit_logs (agent, request, result, timestamp, chain_hash) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    ('general', f'old{i}', f'result{i}', ts, h))
+                prev = h
+            legacy.commit()
+            legacy.close()
+
+            conn = init_database(path)
+            v = verify_audit_chain(conn)
+            assert v['ok'] is True, v
+            assert v['entries'] == 2
+            conn.close()
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+        shutil.rmtree(key_td, ignore_errors=True)
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
