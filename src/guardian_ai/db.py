@@ -5,10 +5,45 @@ import os
 import sqlite3
 import stat
 import threading
+from pathlib import Path
 
 from guardian_ai.paths import data_dir
 
 DB_PATH = str(data_dir() / "shield_ai.db")
+
+
+def _chain_migration_marker(db_path: str) -> Path:
+    """Per-database marker, stored with the KMS keys rather than in the
+    DB. Once migration has happened, a legacy-looking database at the same
+    path is a rollback attempt, not migration input: an attacker with DB
+    write access can always rewrite rows into the unkeyed legacy format,
+    so the format alone cannot prove 'this install never migrated'."""
+    digest = hashlib.sha256(
+        str(Path(db_path).resolve()).encode("utf-8")).hexdigest()
+    return data_dir() / ".shield_keys" / f"audit_chain_migrated_{digest}"
+
+
+def _record_chain_migration(db_path: str) -> None:
+    """Best-effort migration marker write. The directory already has to be
+    owner-writable for the KMS keys; failure here must not make a first
+    migration unusable, but a successful write closes the legacy-format
+    rollback path on subsequent starts."""
+    try:
+        path = _chain_migration_marker(db_path)
+        if path.exists():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(path.parent, 0o700)
+            except OSError:
+                pass
+        path.write_text("1\n", encoding="ascii")
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
 
 _EXPECTED_TRIGGERS = (
     "audit_no_update", "audit_no_delete",
@@ -85,13 +120,17 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
 
     _migrate_chain_hash(conn)
     # chain_state was introduced together with the HMAC chain. Its absence
-    # is a legitimate migration only when the audit rows still have a
-    # pre-HMAC shape; after that, init must never re-sign or re-anchor a
-    # broken database (doing so would erase the evidence it verifies).
+    # is a legitimate migration only when this path has no migration marker
+    # and the audit rows still have a pre-HMAC shape; after that, init must
+    # never re-sign or re-anchor a broken database (doing so would erase
+    # the evidence it verifies).
     chain_state_exists = conn.execute(
         "SELECT 1 FROM sqlite_master "
         "WHERE type='table' AND name='chain_state'").fetchone() is not None
+    if chain_state_exists:
+        _record_chain_migration(db_path)
     legacy_migration = (not chain_state_exists
+                        and not _chain_migration_marker(db_path).exists()
                         and _is_pre_chain_state_db(conn))
     # append-only triggers are dropped at init start so migrations can
     # still write (re-signed below); they are re-created at init end.
@@ -138,6 +177,7 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
         _resign_legacy_chain(conn)
         _backfill_chain(conn)
         _bootstrap_chain_state(conn)
+        _record_chain_migration(db_path)
     # append-only layer: block UPDATE/DELETE on audit_logs. Stops naive
     # edits and bugs (an attacker who owns the file can drop triggers,
     # which is why the keyed chain below is the real integrity check).
@@ -386,10 +426,10 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
         "WHERE id = 1").fetchone()
-    # Missing chain_state with rows present IS tampering - init always
-    # creates it, so its absence means the attacker deleted it to evade
-    # the tail-deletion check below.
-    if not state and rows:
+    # Missing chain_state IS tampering - init always creates it, even for
+    # an empty database. Otherwise deleting every row plus the state would
+    # look identical to a never-used install.
+    if not state:
         return {"ok": False, "broken_at": None,
                 "reason": "chain_state missing - possible tamper"}
     if state:
