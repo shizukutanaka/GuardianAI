@@ -1031,7 +1031,7 @@ class _Handler(BaseHTTPRequestHandler):
         - same checks as the CLI `decrypt` command."""
         try:
             from pathlib import Path
-            from guardian_ai.db import _chain_hash, _state_hmac
+            from guardian_ai.db import _chain_hash_version, _state_hmac
             from guardian_ai.encryption import Encryption
             length = int(self.headers.get("Content-Length", 0))
             payload = json.loads(
@@ -1064,13 +1064,20 @@ class _Handler(BaseHTTPRequestHandler):
             out = {"ok": False, "reason": "no chain_state in export"}
             if st and st.get("state_hmac") == _state_hmac(
                     st.get("row_count"), st.get("head")):
+                entries_ok = True
                 prev = ""
                 for e in sorted(data["entries"], key=lambda x: x["id"]):
-                    prev = _chain_hash(prev, e["agent"], e["request"],
-                                       e["result"], e["timestamp"])
+                    stored = e.get("chain_hash") or ""
+                    if not _chain_hash_version(
+                            prev, e["agent"], e["request"], e["result"],
+                            e["timestamp"], stored):
+                        entries_ok = False
+                        break
+                    prev = stored
+                reaches_head = entries_ok and prev == st["head"]
                 out = ({"ok": True, "entries": st["row_count"],
                         "anchor": f"head {st['head'][:16]}..."}
-                       if prev == st["head"]
+                       if reaches_head
                        else {"ok": False, "entries": st["row_count"],
                              "anchor": f"head {st['head'][:16]}...",
                              "reason": "entries do not reach signed head"})

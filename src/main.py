@@ -875,7 +875,7 @@ def main() -> None:
                 target = Path(files[-1].strip())
                 try:
                     import json as _json
-                    from guardian_ai.db import _state_hmac, _chain_hash
+                    from guardian_ai.db import _state_hmac, _chain_hash_version
                     from guardian_ai.encryption import Encryption
                     try:
                         raw = Encryption().decrypt(
@@ -898,13 +898,18 @@ def main() -> None:
                                                         st.get("head")))
                         entries_ok = False
                         if anchor_ok:
+                            entries_ok = True
                             prev = ""
                             for e in sorted(data["entries"],
                                             key=lambda x: x["id"]):
-                                prev = _chain_hash(
-                                    prev, e["agent"], e["request"],
-                                    e["result"], e["timestamp"])
-                            entries_ok = prev == st["head"]
+                                stored = e.get("chain_hash") or ""
+                                if not _chain_hash_version(
+                                        prev, e["agent"], e["request"],
+                                        e["result"], e["timestamp"], stored):
+                                    entries_ok = False
+                                    break
+                                prev = stored
+                            entries_ok = entries_ok and prev == st["head"]
                         if json_out:
                             print(_json.dumps(
                                 {"ok": anchor_ok and entries_ok,

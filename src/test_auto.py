@@ -1990,6 +1990,49 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "chain_delimiter_boundary_tamper": HEADER + """
+def test():
+    import tempfile
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _legacy_keyed_chain_hash, _update_chain_state)
+
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 'tamper.db'))
+        rid = audit_log(conn, 'general', 'a|x', 'y')
+        assert verify_audit_chain(conn)['ok'] is True
+        conn.execute('DROP TRIGGER IF EXISTS audit_no_update')
+        conn.execute("UPDATE audit_logs SET request='a', result='x|y' WHERE id=?",
+                     (rid,))
+        conn.commit()
+        v = verify_audit_chain(conn)
+        assert v['ok'] is False and v['broken_at'] == rid, v
+        conn.close()
+
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 'mixed.db'))
+        ts = '2024-01-01 00:00:00'
+        legacy_hash = _legacy_keyed_chain_hash(
+            '', 'general', 'legacy', 'row', ts)
+        conn.execute(
+            'INSERT INTO audit_logs (agent, request, result, timestamp, chain_hash) '
+            'VALUES (?, ?, ?, ?, ?)',
+            ('general', 'legacy', 'row', ts, legacy_hash))
+        conn.commit()
+        _update_chain_state(conn)
+        v = verify_audit_chain(conn)
+        assert v['ok'] is True and v['legacy_hash_rows'] == 1, v
+        audit_log(conn, 'general', 'new', 'row')
+        v = verify_audit_chain(conn)
+        assert v['ok'] is True and v['entries'] == 2, v
+        special = 'line1' + chr(10) + 'line2' + chr(0) + '|pipe|日本語🙂'
+        rid = audit_log(conn, 'general', special, special)
+        got = conn.execute(
+            'SELECT request, result FROM audit_logs WHERE id=?', (rid,)).fetchone()
+        assert got == (special, special)
+        assert verify_audit_chain(conn)['ok'] is True
+        conn.close()
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
