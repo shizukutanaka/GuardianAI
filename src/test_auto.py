@@ -2198,6 +2198,66 @@ def test():
         conn.close()
 """ + FOOTER,
 
+    "chain_rollback_highwater": HEADER + """
+def test():
+    import tempfile
+    from guardian_ai.db import init_database, audit_log, verify_audit_chain
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                conn = init_database(os.path.join(td, 'rollback.db'))
+                for i in range(3):
+                    audit_log(conn, 'general', f'req{i}', f'res{i}')
+                state3 = conn.execute(
+                    'SELECT row_count, head, state_hmac FROM chain_state '
+                    'WHERE id=1').fetchone()
+                for i in range(3, 5):
+                    audit_log(conn, 'general', f'req{i}', f'res{i}')
+                v = verify_audit_chain(conn)
+                assert v['ok'] is True, v
+                assert v['highwater_anchor'] is True, v
+                assert v['highwater_tip_id'] == 5, v
+
+                conn.execute('DROP TRIGGER IF EXISTS audit_no_delete')
+                conn.execute('DELETE FROM audit_logs WHERE id IN (4, 5)')
+                conn.execute(
+                    'UPDATE chain_state SET row_count=?, head=?, state_hmac=? '
+                    'WHERE id=1', state3)
+                conn.commit()
+                v = verify_audit_chain(conn)
+                assert v['ok'] is False, v
+                assert v['rollback_detected'] is True, v
+                assert 'high-water mark' in v['reason'], v
+                conn.close()
+
+            with tempfile.TemporaryDirectory() as td:
+                conn = init_database(os.path.join(td, 'empty-replay.db'))
+                empty_state = conn.execute(
+                    'SELECT row_count, head, state_hmac FROM chain_state '
+                    'WHERE id=1').fetchone()
+                for i in range(2):
+                    audit_log(conn, 'general', f'req{i}', f'res{i}')
+                conn.execute('DROP TRIGGER IF EXISTS audit_no_delete')
+                conn.execute('DELETE FROM audit_logs')
+                conn.execute(
+                    'UPDATE chain_state SET row_count=?, head=?, state_hmac=? '
+                    'WHERE id=1', empty_state)
+                conn.commit()
+                v = verify_audit_chain(conn)
+                assert v['ok'] is False, v
+                assert v['rollback_detected'] is True, v
+                assert 'high-water mark' in v['reason'], v
+                conn.close()
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
