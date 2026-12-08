@@ -654,6 +654,115 @@ def test():
         wconn.close()
 """ + FOOTER,
 
+    "export_roundtrip_verify_scope": HEADER + """
+def test():
+    import json, subprocess, tempfile
+    from pathlib import Path
+    names = ('GUARDIANAI_KEY_SHIELDAI', 'SHIELDAI_KEY_SHIELDAI',
+             'GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            data_home = os.path.join(td, 'data')
+            os.makedirs(data_home)
+            os.environ['GUARDIANAI_DATA_DIR'] = data_home
+            from guardian_ai.db import (init_database, audit_log, export_audit,
+                                        _chain_hash, _update_chain_state)
+            from guardian_ai.encryption import Encryption
+
+            src_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+            env = os.environ.copy()
+
+            def cli_decrypt(path):
+                cli = subprocess.run(
+                    [sys.executable, os.path.join(src_dir, 'main.py'),
+                     'decrypt', '--json', path],
+                    capture_output=True, text=True, timeout=30, env=env)
+                assert cli.returncode == 0, cli.stderr
+                return json.loads(cli.stdout)
+
+            conn = init_database(os.path.join(td, 'roundtrip.db'))
+            audit_log(conn, 'general', 'roundtrip null-latency row', 'result',
+                      latency_ms=None)
+            export_path = export_audit(conn, out_dir=td)
+            conn.close()
+
+            original = cli_decrypt(export_path)
+            assert original['ok'] is True, original
+            assert original['v3_hash_rows'] == 1, original
+            assert original['metadata_authenticated_rows'] == 1, original
+            assert original['metadata_unauthenticated_rows'] == 0, original
+
+            enc = Encryption()
+            raw = Path(export_path).read_text(encoding='utf-8')
+            payload = json.loads(enc.decrypt(raw))
+            payload['entries'][0].pop('latency_ms')
+            incomplete = os.path.join(td, 'missing-latency.enc')
+            Path(incomplete).write_text(
+                enc.encrypt(json.dumps(payload, ensure_ascii=False)),
+                encoding='utf-8')
+            missing = cli_decrypt(incomplete)
+            assert missing['ok'] is False, missing
+            assert missing['entries_ok'] is False, missing
+            assert 'metadata' in missing['reason'], missing
+
+            conn = init_database(os.path.join(td, 'legacy-v2.db'))
+            ts = '2024-01-01 00:00:00'
+            v2_hash = _chain_hash('', 'general', 'legacy export row',
+                                  'result', ts)
+            conn.execute(
+                'INSERT INTO audit_logs (agent, request, result, timestamp, '
+                'latency_ms, chain_hash) VALUES (?, ?, ?, ?, ?, ?)',
+                ('general', 'legacy export row', 'result', ts, 555, v2_hash))
+            conn.commit()
+            _update_chain_state(conn)
+            legacy_path = export_audit(conn, out_dir=td)
+            conn.close()
+            legacy = cli_decrypt(legacy_path)
+            assert legacy['ok'] is True, legacy
+            assert legacy['v2_hash_rows'] == 1, legacy
+            assert legacy['metadata_authenticated_rows'] == 0, legacy
+            assert legacy['metadata_unauthenticated_rows'] == 1, legacy
+
+            import threading, urllib.request
+            from http.server import ThreadingHTTPServer
+            import guardian_ai.webui as webui
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), webui._Handler)
+            srv.token = 'test-tok'
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = srv.server_address[1]
+
+                def ui_decrypt(path):
+                    body = json.dumps({'path': path}).encode()
+                    req = urllib.request.Request(
+                        f'http://127.0.0.1:{port}/api/decrypt', data=body,
+                        headers={'Content-Type': 'application/json',
+                                 'X-Token': 'test-tok'}, method='POST')
+                    with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - localhost test server
+                        return json.loads(resp.read())
+
+                ui_original = ui_decrypt(export_path)
+                assert ui_original['ok'] is True, ui_original
+                assert ui_original['metadata_authenticated_rows'] == 1, ui_original
+                ui_missing = ui_decrypt(incomplete)
+                assert ui_missing['ok'] is False, ui_missing
+                assert 'metadata' in ui_missing['reason'], ui_missing
+                ui_legacy = ui_decrypt(legacy_path)
+                assert ui_legacy['ok'] is True, ui_legacy
+                assert ui_legacy['metadata_unauthenticated_rows'] == 1, ui_legacy
+            finally:
+                srv.shutdown()
+                srv.server_close()
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "backup_collision": HEADER + """
 def test():
     import os, sqlite3, tempfile

@@ -881,7 +881,7 @@ def main() -> None:
                 target = Path(files[-1].strip())
                 try:
                     import json as _json
-                    from guardian_ai.db import _state_hmac, _chain_hash_version
+                    from guardian_ai.db import _state_hmac, verify_export_entries
                     from guardian_ai.encryption import Encryption
                     try:
                         raw = Encryption().decrypt(
@@ -902,32 +902,37 @@ def main() -> None:
                         anchor_ok = bool(st and st.get("state_hmac")
                                          == _state_hmac(st.get("row_count"),
                                                         st.get("head")))
-                        entries_ok = False
+                        entry_verify = {"ok": False}
                         if anchor_ok:
-                            entries_ok = True
-                            prev = ""
-                            for e in sorted(data["entries"],
-                                            key=lambda x: x["id"]):
-                                stored = e.get("chain_hash") or ""
-                                if not _chain_hash_version(
-                                        prev, e["agent"], e["request"],
-                                        e["result"], e["timestamp"], stored,
-                                        e.get("latency_ms"), row_id=e["id"]):
-                                    entries_ok = False
-                                    break
-                                prev = stored
-                            entries_ok = entries_ok and prev == st["head"]
+                            entry_verify = verify_export_entries(
+                                data.get("entries"), st.get("head"))
+                        entries_ok = entry_verify["ok"]
                         if json_out:
-                            print(_json.dumps(
-                                {"ok": anchor_ok and entries_ok,
-                                 "anchor_ok": anchor_ok,
-                                 "entries_ok": entries_ok,
-                                 "entries": len(data.get("entries", [])),
-                                 "reason": None if entries_ok
-                                          else "entries chain mismatch"
+                            scope_keys = (
+                                "legacy_hash_rows", "v2_hash_rows",
+                                "v3_hash_rows", "authenticated_fields",
+                                "metadata_fields",
+                                "metadata_authenticated_rows",
+                                "metadata_unauthenticated_rows")
+                            verdict = {
+                                "ok": anchor_ok and entries_ok,
+                                "anchor_ok": anchor_ok,
+                                "entries_ok": entries_ok,
+                                "entries": entry_verify.get(
+                                    "entries",
+                                    len(data.get("entries", []))
+                                    if isinstance(data.get("entries"), list)
+                                    else 0),
+                                "reason": None if entries_ok
+                                          else entry_verify.get("reason")
                                                 if anchor_ok
-                                                else "anchor signature invalid"},
-                                ensure_ascii=False))
+                                                else "anchor signature invalid"}
+                            if anchor_ok:
+                                verdict.update({
+                                    key: entry_verify[key]
+                                    for key in scope_keys
+                                    if key in entry_verify})
+                            print(_json.dumps(verdict, ensure_ascii=False))
                             continue
                         if anchor_ok:
                             print(f"[anchor ok] signed chain_state "
@@ -940,6 +945,14 @@ def main() -> None:
                                   "[entries MISMATCH] exported entries "
                                   "do not form a chain ending at the "
                                   "signed head - incomplete snapshot")
+                            if entries_ok:
+                                metadata_unauth = entry_verify.get(
+                                    "metadata_unauthenticated_rows", 0)
+                                scope = ("row ids/latency authenticated"
+                                         if not metadata_unauth else
+                                         "row ids/latency not authenticated "
+                                         f"in {metadata_unauth} pre-v3 row(s)")
+                                print(f"[verify scope] {scope}")
                         elif st:
                             print("[anchor INVALID] chain_state signature "
                                   "mismatch - export may be tampered")
