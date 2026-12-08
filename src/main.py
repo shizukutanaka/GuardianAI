@@ -8,7 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from guardian_ai.compliance import audit_integrity, redact
 from guardian_ai.db import (init_database, audit_log, export_audit,
-                            backup_database, record_tasks, verify_audit_chain)
+                            backup_database, record_tasks, verify_audit_chain,
+                            verify_backup_chain)
 from guardian_ai.executor import Executor
 from guardian_ai.router import Router
 
@@ -787,7 +788,7 @@ def main() -> None:
                     try:
                         fconn = _sqlite3.connect(
                             f"file:{file_arg}?mode=ro", uri=True)
-                        v = verify_audit_chain(fconn)
+                        v = verify_backup_chain(fconn, conn)
                         v["file"] = file_arg
                         fconn.close()
                     except Exception as e:

@@ -496,6 +496,75 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
                    "signature" if bad else None})
 
 
+def verify_backup_chain(backup_conn: sqlite3.Connection,
+                        live_conn: sqlite3.Connection) -> dict:
+    """Verify a backup's integrity and its currency against the live chain.
+
+    verify_audit_chain() is intentionally self-contained: an obsolete but
+    untampered backup still verifies because its embedded chain_state was
+    signed with the same KMS key. That is not sufficient evidence for a
+    restore decision - copying that snapshot over the live DB would erase
+    newer audit rows. A restorable backup must therefore both verify
+    internally and match the live chain's authenticated head/count.
+    """
+    result = verify_audit_chain(backup_conn)
+    if not result.get("ok"):
+        result["backup_status"] = "broken"
+        return result
+
+    live = verify_audit_chain(live_conn)
+    backup_state = backup_conn.execute(
+        "SELECT row_count, head FROM chain_state WHERE id = 1").fetchone()
+    live_state = live_conn.execute(
+        "SELECT row_count, head FROM chain_state WHERE id = 1").fetchone()
+    bcount, bhead = backup_state[:2] if backup_state else (None, None)
+    lcount, lhead = live_state[:2] if live_state else (None, None)
+    result["backup_entries"] = bcount
+    result["live_entries"] = lcount
+
+    if not live.get("ok"):
+        result.update(
+            ok=False,
+            backup_status="live-unverified",
+            reason="live audit chain is broken - cannot establish "
+                   "whether this backup is current")
+        return result
+
+    if (bcount, bhead) == (lcount, lhead):
+        result["backup_status"] = "current"
+        return result
+
+    status = "diverged"
+    if bcount < lcount:
+        if bcount == 0:
+            live_prefix_head = ""
+        else:
+            row = live_conn.execute(
+                "SELECT chain_hash FROM audit_logs ORDER BY id "
+                "LIMIT 1 OFFSET ?", (bcount - 1,)).fetchone()
+            live_prefix_head = row[0] if row else None
+        if live_prefix_head == bhead:
+            status = "outdated"
+            delta = lcount - bcount
+            noun = "entry" if delta == 1 else "entries"
+            reason = (f"backup is outdated: it ends at entry {bcount}; "
+                      f"the live chain has {lcount} entries - restoring "
+                      f"it would erase {delta} newer {noun}")
+        else:
+            reason = ("backup chain diverges from the live audit chain - "
+                      "restoring it would replace current records")
+    elif bcount > lcount:
+        status = "newer-than-live"
+        reason = ("backup is newer than the live database: the live "
+                  "database may already have been rolled back")
+    else:
+        reason = ("backup chain head differs from the live audit chain "
+                  "at the same length - diverged or tampered")
+    result.update(ok=False, broken_at=None, backup_status=status,
+                  reason=reason)
+    return result
+
+
 def _forged_work_records(conn: sqlite3.Connection) -> int:
     """Count work-record rows (tasks + task_queue) whose HMAC signature
     is invalid, plus unsigned rows newer than the last signed one -
@@ -754,4 +823,5 @@ def backup_database(conn: sqlite3.Connection, out_dir: str = None) -> str:
 
 
 __all__ = ["init_database", "audit_log", "record_tasks", "export_audit",
-           "backup_database", "verify_audit_chain", "DB_PATH"]
+           "backup_database", "verify_audit_chain", "verify_backup_chain",
+           "DB_PATH"]
