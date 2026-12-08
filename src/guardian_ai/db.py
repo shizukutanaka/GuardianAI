@@ -230,16 +230,63 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def _hmac_sha256(body: bytes) -> str:
+    from guardian_ai.kms import get_key
+    return hmac.new(get_key("audit_chain"), body,
+                    hashlib.sha256).hexdigest()
+
+
+def _legacy_keyed_chain_hash(prev: str, agent: str, request: str,
+                             result: str, timestamp: str) -> str:
+    """The first keyed chain format. It is accepted only for rows already
+    written in that format: its plain `|` concatenation is ambiguous when
+    the fields themselves contain the separator."""
+    body = f"{prev}|{agent}|{request}|{result}|{timestamp}"
+    return _hmac_sha256(body.encode("utf-8"))
+
+
+def _length_prefixed(value: str) -> bytes:
+    data = value.encode("utf-8")
+    return str(len(data)).encode("ascii") + b":" + data + b";"
+
+
 def _chain_hash(prev: str, agent: str, request: str, result: str,
                 timestamp: str) -> str:
     """HMAC(key, prev + row fields) over the chain. A bare hash can be
     recomputed by anyone with DB access (forgeable); a keyed MAC needs the
     KMS key, which lives outside the DB (DPAPI-protected), so an attacker
-    who can only write rows cannot re-sign a forged chain."""
-    from guardian_ai.kms import get_key
-    body = f"{prev}|{agent}|{request}|{result}|{timestamp}"
-    return hmac.new(get_key("audit_chain"), body.encode("utf-8"),
-                    hashlib.sha256).hexdigest()
+    who can only write rows cannot re-sign a forged chain.
+
+    v2 length-prefixes every field before concatenation. The v1 pipe-joined
+    representation was ambiguous: moving a `|` between request/result (for
+    example `a|x` + `y` -> `a` + `x|y`) left the MAC input unchanged. The
+    explicit v2 domain prefix also prevents a v2 row from being interpreted
+    as a v1 row during compatibility verification."""
+    body = b"guardianai-audit-chain-v2\0" + b"".join(
+        _length_prefixed(part)
+        for part in (prev, agent, request, result, timestamp))
+    return _hmac_sha256(body)
+
+
+def _chain_hash_version(prev: str, agent: str, request: str, result: str,
+                        timestamp: str, stored: str) -> int:
+    """Return the chain format `stored` authenticates as, or 0.
+
+    Trying v2 before the v1 compatibility format is safe because the two
+    inputs are domain-separated: a v2 signature cannot become a v1
+    signature merely by moving separator characters between fields."""
+    parts = (prev, agent, request, result, timestamp)
+    if not isinstance(stored, str) or not all(
+            isinstance(part, str) for part in parts):
+        return 0
+    if hmac.compare_digest(
+            stored, _chain_hash(prev, agent, request, result, timestamp)):
+        return 2
+    if hmac.compare_digest(
+            stored, _legacy_keyed_chain_hash(prev, agent, request, result,
+                                             timestamp)):
+        return 1
+    return 0
 
 
 def _legacy_chain_hash(prev: str, agent: str, request: str, result: str,
@@ -459,17 +506,20 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
         "SELECT id, agent, request, result, timestamp, chain_hash "
         "FROM audit_logs ORDER BY id").fetchall()
     prev = ""
+    legacy_rows = 0
     for rid, agent, req, res, ts, stored in rows:
         if stored is None:
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": rid, "reason": "missing chain_hash"})
-        expect = _chain_hash(prev, agent, req, res, ts)
-        if expect != stored:
+        version = _chain_hash_version(prev, agent, req, res, ts, stored)
+        if version == 0:
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": rid,
                  "key_mismatch_possible": True,
                  "reason": "row content or chain_hash was modified, "
                            "or the audit key changed"})
+        if version == 1:
+            legacy_rows += 1
         prev = stored
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
@@ -506,6 +556,7 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     return _with_key_reinitialization_notice(
         {"ok": bad == 0, "broken_at": None, "entries": len(rows),
          "triggers_missing": missing, "forged_tasks": bad,
+         "legacy_hash_rows": legacy_rows,
          "reason": f"{bad} forged work-record row(s) - invalid "
                    "signature" if bad else None})
 
