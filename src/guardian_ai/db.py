@@ -1518,7 +1518,8 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
          "truncated": truncated,
          "entries": [{"id": r[0], "agent": r[1], "request": r[2],
                       "result": r[3], "timestamp": r[4],
-                      "latency_ms": r[5], "chain_hash": r[6]} for r in rows],
+                      "latency_ms": r[5], "chain_hash": r[6]}
+                     for r in reversed(rows)],
          # work_record is operational state, not audit-grade - it is not
          # chain-protected and can be falsified by INSERT (task_queue is
          # the working queue, audit_logs is the immutable record). Mark

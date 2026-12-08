@@ -591,7 +591,7 @@ def test():
         first_requests = [e['request'] for e in first_payload['entries']]
         second_requests = [e['request'] for e in second_payload['entries']]
         assert first_requests == ['collision first']
-        assert second_requests == ['collision second', 'collision first']
+        assert second_requests == ['collision first', 'collision second']
         conn.close()
 """ + FOOTER,
 
@@ -756,6 +756,59 @@ def test():
             finally:
                 srv.shutdown()
                 srv.server_close()
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
+    "export_roundtrip_order_fidelity": HEADER + """
+def test():
+    import json, tempfile
+    from pathlib import Path
+    names = ('GUARDIANAI_KEY_SHIELDAI', 'SHIELDAI_KEY_SHIELDAI',
+             'GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            data_home = os.path.join(td, 'data')
+            os.makedirs(data_home)
+            os.environ['GUARDIANAI_DATA_DIR'] = data_home
+            from guardian_ai.db import init_database, audit_log, export_audit
+            from guardian_ai.encryption import Encryption
+
+            conn = init_database(os.path.join(td, 'roundtrip-order.db'))
+            probes = [
+                ('unicode newline', '日本語🙂' + chr(10) + '改行',
+                 '結果' + chr(13) + chr(10) + 'テスト', None),
+                ('delimiter', 'a|x', 'x|y', 0),
+                ('nul', 'before' + chr(0) + 'after',
+                 'line1' + chr(10) + 'line2', 123),
+            ]
+            for _, request, result, latency in probes:
+                audit_log(conn, 'general', request, result,
+                          latency_ms=latency)
+            rows = conn.execute(
+                'SELECT id, agent, request, result, timestamp, latency_ms, '
+                'chain_hash FROM audit_logs ORDER BY id').fetchall()
+            export_path = export_audit(conn, out_dir=td)
+            conn.close()
+
+            payload = json.loads(Encryption().decrypt(
+                Path(export_path).read_text(encoding='utf-8')))
+            entries = payload['entries']
+            actual_order = [entry['id'] for entry in entries]
+            expected_order = [row[0] for row in rows]
+            assert actual_order == expected_order, (
+                f'export order {actual_order} != audit order {expected_order}')
+            roundtrip = [tuple(entry[key] for key in
+                               ('id', 'agent', 'request', 'result',
+                                'timestamp', 'latency_ms', 'chain_hash'))
+                         for entry in entries]
+            assert roundtrip == rows
+            assert payload['truncated'] is False
     finally:
         os.environ.pop('GUARDIANAI_DATA_DIR', None)
         for k, v in saved.items():
