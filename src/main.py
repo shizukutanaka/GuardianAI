@@ -874,7 +874,19 @@ def main() -> None:
                     import json as _json
                     from guardian_ai.db import _state_hmac, _chain_hash
                     from guardian_ai.encryption import Encryption
-                    raw = Encryption().decrypt(target.read_text(encoding="utf-8"))
+                    try:
+                        raw = Encryption().decrypt(
+                            target.read_text(encoding="utf-8"))
+                    except ValueError:
+                        verdict = {
+                            "ok": False,
+                            "reason": "export cannot be authenticated - key "
+                                      "missing/different or file "
+                                      "tampered/invalid"}
+                        print(_json.dumps(verdict, ensure_ascii=False)
+                              if json_out else
+                              f"decrypt unverifiable: {verdict['reason']}")
+                        continue
                     try:
                         data = _json.loads(raw)
                         st = data.get("chain_state")
