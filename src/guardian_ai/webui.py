@@ -338,6 +338,8 @@ const STR={
      noAnswer:'(回答なし)',
      llmNote:'LLM 推論 ({model}) - モデル生成・未検証',
      chainOk:'チェーン正常 - {n} 件を検証 (HMAC + chain_state)',
+     metaOk:'id/latency も全件検証済み',
+     metaPartial:'旧形式 {n} 件は id/latency 未検証',
      chainBroken:'チェーン破損{at}',
      verifyFailed:'検証に失敗しました',
      updateCheck:'更新チェック',
@@ -385,6 +387,8 @@ const STR={
      noAnswer:'(no answer)',
      llmNote:'LLM inference ({model}) - model-generated, unverified',
      chainOk:'chain ok - {n} entries verified (HMAC + chain_state)',
+     metaOk:'row ids/latency authenticated for all rows',
+     metaPartial:'{n} pre-v3 row(s) do not authenticate id/latency',
      chainBroken:'chain BROKEN{at}',
      verifyFailed:'verify failed',
      updateCheck:'update check',
@@ -585,10 +589,12 @@ async function doVerify(){
     const v=await J('/api/verify');
     // forged tasks / missing chain_state have broken_at=null - '#null'
     // would be a wrong display, so the reason alone carries those.
+    const legacyMeta=v.metadata_unauthenticated_rows||0;
     toast(v.ok?tf('chainOk',{n:v.entries})
              :tf('chainBroken',
                  {at:v.broken_at!=null?' at #'+v.broken_at:''}),
-          v.ok?'':v.reason||'');
+          v.ok?(legacyMeta?tf('metaPartial',{n:legacyMeta}):t('metaOk'))
+               :v.reason||'');
   }catch(e){toast(t('verifyFailed'),e.message)}
 }
 async function doUpdate(){
@@ -1070,7 +1076,8 @@ class _Handler(BaseHTTPRequestHandler):
                     stored = e.get("chain_hash") or ""
                     if not _chain_hash_version(
                             prev, e["agent"], e["request"], e["result"],
-                            e["timestamp"], stored):
+                            e["timestamp"], stored, e.get("latency_ms"),
+                            row_id=e["id"]):
                         entries_ok = False
                         break
                     prev = stored

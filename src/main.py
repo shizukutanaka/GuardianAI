@@ -802,13 +802,19 @@ def main() -> None:
                     import json as _json
                     print(_json.dumps(v, ensure_ascii=False))
                 elif v["ok"]:
+                    metadata_unauth = v.get("metadata_unauthenticated_rows", 0)
+                    scope = ("row ids/latency authenticated"
+                             if not metadata_unauth else
+                             f"row ids/latency not authenticated in "
+                             f"{metadata_unauth} pre-v3 row(s)")
                     print(f"chain ok: {v['entries']} entries verified "
-                          "(HMAC chain + chain_state head/count)")
+                          f"(HMAC chain + chain_state head/count; {scope})")
                 else:
                     # broken_at is None for forged tasks / missing
                     # chain_state / trigger issues - '#None' is a wrong
                     # display, so show the reason alone there.
-                    at = f" at #{v['broken_at']}" if v.get("broken_at") else ""
+                    at = (f" at #{v['broken_at']}"
+                          if v.get("broken_at") is not None else "")
                     print(f"chain BROKEN{at}: {v.get('reason','')}")
                 continue
             if cmd == "export --json":
@@ -905,7 +911,8 @@ def main() -> None:
                                 stored = e.get("chain_hash") or ""
                                 if not _chain_hash_version(
                                         prev, e["agent"], e["request"],
-                                        e["result"], e["timestamp"], stored):
+                                        e["result"], e["timestamp"], stored,
+                                        e.get("latency_ms"), row_id=e["id"]):
                                     entries_ok = False
                                     break
                                 prev = stored
