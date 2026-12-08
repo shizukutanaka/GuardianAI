@@ -2467,6 +2467,95 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "webui_highwater_cache_expiry": HEADER + """
+def test():
+    import sqlite3, tempfile
+    from pathlib import Path
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        import guardian_ai.webui as webui
+        from guardian_ai.db import (init_database, audit_log,
+                                    verify_audit_chain)
+
+        class Executor:
+            llm = None
+
+        # The high-water store is a separate file from the main database.
+        # Editing it out-of-band touches neither the signed chain boundary
+        # nor the database revision, so a cache scoped only to those would
+        # keep returning the pre-edit verification as green.
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            webui._chain_verify_cache = {'scope': None, 'result': None}
+            conn = init_database(os.path.join(td, 'store-edit.db'))
+            audit_log(conn, 'general', 'request one', 'result one')
+            audit_log(conn, 'general', 'request two', 'result two')
+            first = webui._status_payload(conn, Executor())
+            assert first['chain']['ok'] is True, first['chain']
+            store = Path(td) / '.shield_keys' / 'audit_chain_highwater.db'
+            assert store.exists()
+            hw = sqlite3.connect(str(store))
+            hw.execute('UPDATE chain_highwater SET tip_id = tip_id + 100')
+            hw.commit()
+            hw.close()
+            direct = verify_audit_chain(conn)
+            assert direct['ok'] is False, direct
+            second = webui._status_payload(conn, Executor())
+            assert second['chain']['ok'] is False, second['chain']
+            assert 'full verification failed' in second['chain']['tip']
+            conn.close()
+
+        # The high-water signing key is independent of the audit-chain key.
+        # Replacing it out-of-band invalidates every stored high-water
+        # signature, so the pre-replacement green result must expire even
+        # though neither the database nor the audit key changed.
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            webui._chain_verify_cache = {'scope': None, 'result': None}
+            conn = init_database(os.path.join(td, 'key-replaced.db'))
+            audit_log(conn, 'general', 'request one', 'result one')
+            first = webui._status_payload(conn, Executor())
+            assert first['chain']['ok'] is True, first['chain']
+            key_file = (Path(td) / '.shield_keys' /
+                        'audit_chain_highwater.key')
+            assert key_file.exists()
+            key_file.write_bytes(os.urandom(32))
+            direct = verify_audit_chain(conn)
+            assert direct['ok'] is False, direct
+            second = webui._status_payload(conn, Executor())
+            assert second['chain']['ok'] is False, second['chain']
+            assert 'full verification failed' in second['chain']['tip']
+            conn.close()
+
+        # An UNCHANGED high-water input set must still hit the cache -
+        # otherwise the cache would be dead code and every poll would
+        # re-walk the whole chain.
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            webui._chain_verify_cache = {'scope': None, 'result': None}
+            conn = init_database(os.path.join(td, 'cache-live.db'))
+            audit_log(conn, 'general', 'request one', 'result one')
+            first = webui._status_payload(conn, Executor())
+            assert first['chain']['ok'] is True, first['chain']
+            cached_scope = webui._chain_verify_cache['scope']
+            cached_result = webui._chain_verify_cache['result']
+            assert cached_scope is not None and cached_result is not None
+            second = webui._status_payload(conn, Executor())
+            assert second['chain']['ok'] is True, second['chain']
+            # A cache hit returns the stored object itself; a miss would
+            # re-walk the chain and store a fresh dict.
+            assert webui._chain_verify_cache['result'] is cached_result
+            conn.close()
+    finally:
+        webui._chain_verify_cache = {'scope': None, 'result': None}
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "chain_delimiter_boundary_tamper": HEADER + """
 def test():
     import tempfile
