@@ -579,6 +579,91 @@ def test():
         conn.close()
 """ + FOOTER,
 
+    "backup_outdated_verify": HEADER + """
+def test():
+    import base64, json, os, shutil, sqlite3, subprocess, tempfile
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                verify_backup_chain)
+
+    key = base64.b64encode(b'O' * 32).decode()
+    saved_key = os.environ.get('GUARDIANAI_KEY_AUDIT_CHAIN')
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            live_path = os.path.join(td, 'shield_ai.db')
+            live = init_database(live_path)
+            audit_log(live, 'general', 'before backup', 'result one')
+            backup = backup_database(live, out_dir=td)
+
+            snap = sqlite3.connect(f'file:{backup}?mode=ro', uri=True)
+            try:
+                current = verify_backup_chain(snap, live)
+            finally:
+                snap.close()
+            assert current['ok'] is True
+            assert current['backup_status'] == 'current'
+
+            audit_log(live, 'general', 'post-backup record', 'result two')
+            snap = sqlite3.connect(f'file:{backup}?mode=ro', uri=True)
+            try:
+                stale = verify_backup_chain(snap, live)
+            finally:
+                snap.close()
+            assert stale['ok'] is False
+            assert stale['backup_status'] == 'outdated'
+            assert stale['backup_entries'] == 1
+            assert stale['live_entries'] == 2
+            assert 'erase 1 newer entry' in stale['reason']
+
+            src = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            cp = subprocess.run(
+                [sys.executable, os.path.join(src, 'main.py'),
+                 'verify', backup, '--json'],
+                env=os.environ.copy(), text=True, capture_output=True,
+                timeout=20)
+            assert cp.returncode == 0, cp.stderr
+            cli = json.loads(cp.stdout)
+            assert cli['ok'] is False
+            assert cli['backup_status'] == 'outdated'
+            assert cli['file'] == backup
+
+            newer = backup_database(live, out_dir=td)
+            live.close()
+            shutil.copyfile(backup, live_path)
+            restored = init_database(live_path)
+            snap = sqlite3.connect(f'file:{newer}?mode=ro', uri=True)
+            try:
+                rolled_back = verify_backup_chain(snap, restored)
+            finally:
+                snap.close()
+            assert rolled_back['ok'] is False
+            assert rolled_back['backup_status'] == 'newer-than-live'
+            assert 'rolled back' in rolled_back['reason']
+
+            audit_log(restored, 'general', 'post-restore record', 'result three')
+            snap = sqlite3.connect(f'file:{newer}?mode=ro', uri=True)
+            try:
+                diverged = verify_backup_chain(snap, restored)
+            finally:
+                snap.close()
+                restored.close()
+            assert diverged['ok'] is False
+            assert diverged['backup_status'] == 'diverged'
+            assert 'diverges' in diverged['reason'] or 'differs' in diverged['reason']
+    finally:
+        if saved_key is None:
+            os.environ.pop('GUARDIANAI_KEY_AUDIT_CHAIN', None)
+        else:
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = saved_key
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "backup_perm": HEADER + """
 def test():
     import os, tempfile
