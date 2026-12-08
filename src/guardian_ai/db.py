@@ -256,35 +256,82 @@ def _length_prefixed(value: str) -> bytes:
     return str(len(data)).encode("ascii") + b":" + data + b";"
 
 
+_LATENCY_UNSET = object()
+_ROW_ID_UNSET = object()
+
+
+def _canonical_scalar(value) -> str:
+    """Type-tagged canonical form for a scalar row-metadata column.
+
+    SQLite's INTEGER affinity normally returns int/None for latency_ms and
+    INTEGER PRIMARY KEY returns int for id, but SQLite values are dynamically
+    typed; including the type stops a text/integer type rewrite from being
+    invisible to the row MAC."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return f"bool:{int(value)}"
+    if isinstance(value, int):
+        return f"int:{value}"
+    if isinstance(value, float):
+        return f"float:{value!r}"
+    if isinstance(value, bytes):
+        return "bytes:" + value.hex()
+    return f"text:{value}"
+
+
 def _chain_hash(prev: str, agent: str, request: str, result: str,
-                timestamp: str) -> str:
+                timestamp: str, latency_ms=_LATENCY_UNSET, *,
+                row_id=_ROW_ID_UNSET) -> str:
     """HMAC(key, prev + row fields) over the chain. A bare hash can be
     recomputed by anyone with DB access (forgeable); a keyed MAC needs the
     KMS key, which lives outside the DB (DPAPI-protected), so an attacker
     who can only write rows cannot re-sign a forged chain.
 
-    v2 length-prefixes every field before concatenation. The v1 pipe-joined
-    representation was ambiguous: moving a `|` between request/result (for
-    example `a|x` + `y` -> `a` + `x|y`) left the MAC input unchanged. The
-    explicit v2 domain prefix also prevents a v2 row from being interpreted
-    as a v1 row during compatibility verification."""
-    body = b"guardianai-audit-chain-v2\0" + b"".join(
-        _length_prefixed(part)
-        for part in (prev, agent, request, result, timestamp))
+    v2 length-prefixes every content field before concatenation. The v1
+    pipe-joined representation was ambiguous: moving a `|` between
+    request/result (for example `a|x` + `y` -> `a` + `x|y`) left the MAC
+    input unchanged. The explicit v2 domain prefix also prevents a v2 row
+    from being interpreted as a v1 row during compatibility verification.
+
+    v3 additionally authenticates the row id and latency_ms. Passing no
+    metadata deliberately keeps calculating v2: rows written before v3 cannot
+    be retroactively authenticated without trusting whatever metadata an
+    attacker may already have written."""
+    parts = (prev, agent, request, result, timestamp)
+    if latency_ms is _LATENCY_UNSET and row_id is _ROW_ID_UNSET:
+        body = b"guardianai-audit-chain-v2\0" + b"".join(
+            _length_prefixed(part) for part in parts)
+    elif latency_ms is _LATENCY_UNSET or row_id is _ROW_ID_UNSET:
+        raise ValueError("v3 chain rows need both row_id and latency_ms")
+    else:
+        metadata = (_canonical_scalar(row_id),
+                    _canonical_scalar(latency_ms))
+        body = b"guardianai-audit-chain-v3\0" + b"".join(
+            _length_prefixed(part) for part in parts + metadata)
     return _hmac_sha256(body)
 
 
 def _chain_hash_version(prev: str, agent: str, request: str, result: str,
-                        timestamp: str, stored: str) -> int:
+                        timestamp: str, stored: str,
+                        latency_ms=_LATENCY_UNSET, *,
+                        row_id=_ROW_ID_UNSET) -> int:
     """Return the chain format `stored` authenticates as, or 0.
 
-    Trying v2 before the v1 compatibility format is safe because the two
-    inputs are domain-separated: a v2 signature cannot become a v1
-    signature merely by moving separator characters between fields."""
+    Trying v3/v2 before the v1 compatibility format is safe because the
+    inputs are domain-separated: a signature from one format cannot become
+    another format's signature merely by moving separator characters or
+    omitting the latency field."""
     parts = (prev, agent, request, result, timestamp)
     if not isinstance(stored, str) or not all(
             isinstance(part, str) for part in parts):
         return 0
+    if (latency_ms is not _LATENCY_UNSET
+            and row_id is not _ROW_ID_UNSET
+            and hmac.compare_digest(
+                stored, _chain_hash(prev, agent, request, result, timestamp,
+                                    latency_ms, row_id=row_id))):
+        return 3
     if hmac.compare_digest(
             stored, _chain_hash(prev, agent, request, result, timestamp)):
         return 2
@@ -310,12 +357,12 @@ def _resign_legacy_chain(conn: sqlite3.Connection,
     with the keyed HMAC. A chain matching neither algo is left alone
     (verify_audit_chain will honestly report it as broken)."""
     rows = conn.execute(
-        "SELECT id, agent, request, result, timestamp, chain_hash "
-        "FROM audit_logs ORDER BY id").fetchall()
+        "SELECT id, agent, request, result, timestamp, latency_ms, "
+        "chain_hash FROM audit_logs ORDER BY id").fetchall()
     if not rows:
         return
     prev, legacy_ok = "", True
-    for rid, agent, req, res, ts, stored in rows:
+    for rid, agent, req, res, ts, latency, stored in rows:
         if stored != _legacy_chain_hash(prev, agent, req, res, ts):
             legacy_ok = False
             break
@@ -323,8 +370,8 @@ def _resign_legacy_chain(conn: sqlite3.Connection,
     if not legacy_ok:
         return  # already HMAC (verify will pass) or genuinely tampered
     prev = ""
-    for rid, agent, req, res, ts, stored in rows:
-        h = _chain_hash(prev, agent, req, res, ts)
+    for rid, agent, req, res, ts, latency, stored in rows:
+        h = _chain_hash(prev, agent, req, res, ts, latency, row_id=rid)
         conn.execute("UPDATE audit_logs SET chain_hash = ? WHERE id = ?",
                      (h, rid))
         prev = h
@@ -362,15 +409,15 @@ def _backfill_chain(conn: sqlite3.Connection,
     """Hash existing rows (id order). Pre-chain rows become the trusted
     baseline - only NEW tampering can be detected, which is honest."""
     rows = conn.execute(
-        "SELECT id, agent, request, result, timestamp, chain_hash "
-        "FROM audit_logs ORDER BY id").fetchall()
+        "SELECT id, agent, request, result, timestamp, latency_ms, "
+        "chain_hash FROM audit_logs ORDER BY id").fetchall()
     prev = ""
     dirty = False
-    for rid, agent, req, res, ts, existing in rows:
+    for rid, agent, req, res, ts, latency, existing in rows:
         if existing:
             prev = existing
             continue
-        h = _chain_hash(prev, agent, req, res, ts)
+        h = _chain_hash(prev, agent, req, res, ts, latency, row_id=rid)
         conn.execute("UPDATE audit_logs SET chain_hash = ? WHERE id = ?",
                      (h, rid))
         prev = h
@@ -452,11 +499,32 @@ def audit_log(conn: sqlite3.Connection, agent: str, request: str,
             ).fetchone()
             prev = prev_row[0] if prev_row and prev_row[0] else ""
             ts = conn.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
-            h = _chain_hash(prev, agent, request, result, ts)
+            # BEGIN IMMEDIATE above serialises writers, so the next id can
+            # be calculated before insert. Use sqlite_sequence as well as
+            # MAX(id): AUTOINCREMENT must not reuse an id after a rolled-back
+            # or tamper-deleted row, because tasks reference audit_entry_id.
+            # Hashing the id matters too: without it, rewriting an id while
+            # preserving sort order left the chain unchanged even though
+            # audit-entry references had been retargeted.
+            has_sequence = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='sqlite_sequence'").fetchone() is not None
+            max_id = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM audit_logs"
+            ).fetchone()[0]
+            sequence = 0
+            if has_sequence:
+                seq_row = conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='audit_logs'"
+                ).fetchone()
+                sequence = seq_row[0] if seq_row else 0
+            next_id = max(max_id, sequence) + 1
+            h = _chain_hash(prev, agent, request, result, ts, latency_ms,
+                            row_id=next_id)
             cur = conn.execute(
-                "INSERT INTO audit_logs (agent, request, result, timestamp, "
-                "latency_ms, chain_hash) VALUES (?, ?, ?, ?, ?, ?)",
-                (agent, request, result, ts, latency_ms, h))
+                "INSERT INTO audit_logs (id, agent, request, result, timestamp, "
+                "latency_ms, chain_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (next_id, agent, request, result, ts, latency_ms, h))
             # one transaction: the row insert + chain_state update commit
             # together, so a crash can never leave a committed row beside a
             # stale state (which would read as 'tail deleted' - a false
@@ -513,15 +581,18 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
                 "sqlite_quick_check": detail,
                 "reason": f"sqlite quick_check failed: {detail}"}
     rows = conn.execute(
-        "SELECT id, agent, request, result, timestamp, chain_hash "
-        "FROM audit_logs ORDER BY id").fetchall()
+        "SELECT id, agent, request, result, timestamp, latency_ms, "
+        "chain_hash FROM audit_logs ORDER BY id").fetchall()
     prev = ""
     legacy_rows = 0
-    for rid, agent, req, res, ts, stored in rows:
+    v2_rows = 0
+    v3_rows = 0
+    for rid, agent, req, res, ts, latency, stored in rows:
         if stored is None:
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": rid, "reason": "missing chain_hash"})
-        version = _chain_hash_version(prev, agent, req, res, ts, stored)
+        version = _chain_hash_version(prev, agent, req, res, ts, stored,
+                                      latency, row_id=rid)
         if version == 0:
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": rid,
@@ -530,6 +601,10 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
                            "or the audit key changed"})
         if version == 1:
             legacy_rows += 1
+        elif version == 2:
+            v2_rows += 1
+        else:
+            v3_rows += 1
         prev = stored
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
@@ -567,6 +642,12 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
         {"ok": bad == 0, "broken_at": None, "entries": len(rows),
          "triggers_missing": missing, "forged_tasks": bad,
          "legacy_hash_rows": legacy_rows,
+         "v2_hash_rows": v2_rows,
+         "v3_hash_rows": v3_rows,
+         "authenticated_fields": ["agent", "request", "result", "timestamp"],
+         "metadata_fields": ["id", "latency_ms"],
+         "metadata_authenticated_rows": v3_rows,
+         "metadata_unauthenticated_rows": legacy_rows + v2_rows,
          "reason": f"{bad} forged work-record row(s) - invalid "
                    "signature" if bad else None})
 
@@ -810,12 +891,12 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
     try:
         if limit is None:
             rows = conn.execute(
-                "SELECT id, agent, request, result, timestamp, chain_hash "
-                "FROM audit_logs ORDER BY id DESC").fetchall()
+                "SELECT id, agent, request, result, timestamp, latency_ms, "
+                "chain_hash FROM audit_logs ORDER BY id DESC").fetchall()
         else:
             rows = conn.execute(
-                "SELECT id, agent, request, result, timestamp, chain_hash "
-                "FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                "SELECT id, agent, request, result, timestamp, latency_ms, "
+                "chain_hash FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
         truncated = len(rows) < total
         state = conn.execute(
@@ -840,7 +921,7 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
          "truncated": truncated,
          "entries": [{"id": r[0], "agent": r[1], "request": r[2],
                       "result": r[3], "timestamp": r[4],
-                      "chain_hash": r[5]} for r in rows],
+                      "latency_ms": r[5], "chain_hash": r[6]} for r in rows],
          # work_record is operational state, not audit-grade - it is not
          # chain-protected and can be falsified by INSERT (task_queue is
          # the working queue, audit_logs is the immutable record). Mark

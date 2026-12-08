@@ -440,8 +440,8 @@ path, ready = sys.argv[1], sys.argv[2]
 conn = sqlite3.connect(path)
 real_chain_hash = db._chain_hash
 first = [True]
-def slow_chain_hash(prev, *args):
-    h = real_chain_hash(prev, *args)
+def slow_chain_hash(prev, *args, **kwargs):
+    h = real_chain_hash(prev, *args, **kwargs)
     if first[0]:
         first[0] = False
         time.sleep(0.2)
@@ -599,7 +599,7 @@ def test():
 def test():
     import json, os, tempfile, threading
     from guardian_ai.db import (init_database, audit_log, export_audit,
-                                _chain_hash)
+                                _chain_hash_version)
     from guardian_ai.encryption import Encryption
     with tempfile.TemporaryDirectory() as td:
         db = os.path.join(td, 't.db')
@@ -643,8 +643,12 @@ def test():
         assert len(entries) == state['row_count']
         prev = ''
         for entry in sorted(entries, key=lambda x: x['id']):
-            prev = _chain_hash(prev, entry['agent'], entry['request'],
-                               entry['result'], entry['timestamp'])
+            stored = entry['chain_hash']
+            assert _chain_hash_version(
+                prev, entry['agent'], entry['request'], entry['result'],
+                entry['timestamp'], stored, entry.get('latency_ms'),
+                row_id=entry['id'])
+            prev = stored
         assert prev == state['head']
         conn.close()
         wconn.close()
@@ -2128,6 +2132,69 @@ def test():
             'SELECT request, result FROM audit_logs WHERE id=?', (rid,)).fetchone()
         assert got == (special, special)
         assert verify_audit_chain(conn)['ok'] is True
+        conn.close()
+""" + FOOTER,
+
+    "chain_metadata_authenticated": HEADER + """
+def test():
+    import tempfile
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _chain_hash, _update_chain_state)
+
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 'latency.db'))
+        rid = audit_log(conn, 'general', 'latency probe', 'result',
+                        latency_ms=123)
+        v = verify_audit_chain(conn)
+        assert v['ok'] is True, v
+        assert v['v3_hash_rows'] == 1, v
+        assert v['metadata_authenticated_rows'] == 1, v
+        assert v['metadata_unauthenticated_rows'] == 0, v
+
+        # A DB-file writer can drop the append-only trigger; the keyed
+        # chain is the layer that must still notice the edit. latency_ms is
+        # shown as part of the audit entry, so rewriting it must not pass.
+        conn.execute('DROP TRIGGER IF EXISTS audit_no_update')
+        conn.execute('UPDATE audit_logs SET latency_ms=999 WHERE id=?', (rid,))
+        conn.commit()
+        v = verify_audit_chain(conn)
+        assert v['ok'] is False and v['broken_at'] == rid, v
+        conn.close()
+
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 'ids.db'))
+        first = audit_log(conn, 'general', 'id one', 'result')
+        audit_log(conn, 'general', 'id two', 'result')
+        conn.execute('DROP TRIGGER IF EXISTS audit_no_update')
+        # Preserve sort order while rewriting the identifier. Without id in
+        # the row MAC this left the chain unchanged while audit-entry
+        # references were retargeted.
+        conn.execute('UPDATE audit_logs SET id=0 WHERE id=?', (first,))
+        conn.commit()
+        v = verify_audit_chain(conn)
+        assert v['ok'] is False and v['broken_at'] == 0, v
+        conn.close()
+
+    with tempfile.TemporaryDirectory() as td:
+        conn = init_database(os.path.join(td, 'mixed.db'))
+        ts = '2024-01-01 00:00:00'
+        v2_hash = _chain_hash('', 'general', 'old', 'row', ts)
+        conn.execute(
+            'INSERT INTO audit_logs (agent, request, result, timestamp, '
+            'latency_ms, chain_hash) VALUES (?, ?, ?, ?, ?, ?)',
+            ('general', 'old', 'row', ts, 555, v2_hash))
+        conn.commit()
+        _update_chain_state(conn)
+        v = verify_audit_chain(conn)
+        assert v['ok'] is True, v
+        assert v['v2_hash_rows'] == 1, v
+        assert v['metadata_unauthenticated_rows'] == 1, v
+
+        audit_log(conn, 'general', 'new', 'row', latency_ms=5)
+        v = verify_audit_chain(conn)
+        assert v['ok'] is True and v['entries'] == 2, v
+        assert v['metadata_authenticated_rows'] == 1, v
+        assert v['metadata_unauthenticated_rows'] == 1, v
         conn.close()
 """ + FOOTER,
 

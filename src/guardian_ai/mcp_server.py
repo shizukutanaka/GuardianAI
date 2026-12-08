@@ -172,7 +172,9 @@ _TOOLS = {
             "description": "Verify GuardianAI's local audit trail: "
                            "sqlite structural check plus the HMAC "
                            "hash-chain over audit entries (catches "
-                           "hand-edited rows). Read-only.",
+                           "hand-edited rows; v3 rows also authenticate "
+                           "id/latency, and the result reports how many "
+                           "rows have that metadata coverage). Read-only.",
             "inputSchema": {"type": "object", "properties": {}},
         },
     },
