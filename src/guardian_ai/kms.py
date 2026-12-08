@@ -25,6 +25,10 @@ from guardian_ai.paths import data_dir, env
 _KEY_BYTES = 32
 
 
+class KeyConfigurationError(ValueError):
+    """A key environment variable is present but is not valid key material."""
+
+
 def _key_dir() -> Path:
     return data_dir() / ".shield_keys"
 
@@ -60,6 +64,23 @@ def key_reinitialization(service_name: str) -> Optional[dict]:
     }
 
 
+def _decode_env_key(raw: str) -> Optional[bytes]:
+    """Decode documented env-key forms. Hex must be tried even when the
+    text is also syntactically valid base64: a 64-character hex key is
+    valid base64 input but decodes to 48 bytes, so stopping at the first
+    decoder would silently ignore every hex key."""
+    for decode in (
+            lambda: base64.b64decode(raw, validate=True),
+            lambda: bytes.fromhex(raw)):
+        try:
+            key = decode()
+        except (binascii.Error, ValueError):
+            continue
+        if len(key) == _KEY_BYTES:
+            return key
+    return None
+
+
 def _env_key(service_name: str, include_shared: bool = True) -> Optional[bytes]:
     variables = [f"KEY_{service_name.upper()}"]
     if include_shared:
@@ -68,15 +89,15 @@ def _env_key(service_name: str, include_shared: bool = True) -> Optional[bytes]:
         raw = env(var)
         if not raw:
             continue
-        try:
-            key = base64.b64decode(raw, validate=True)
-        except (binascii.Error, ValueError):
-            try:
-                key = bytes.fromhex(raw)
-            except ValueError:
-                continue
-        if len(key) == _KEY_BYTES:
+        key = _decode_env_key(raw)
+        if key is not None:
             return key
+        # A configured but unreadable/short key is not an absent key.
+        # Falling through to the shared key or key file would silently
+        # authenticate with different key material than the operator set.
+        raise KeyConfigurationError(
+            f"environment key for {service_name} is not valid base64/hex "
+            "32-byte key material")
     return None
 
 
@@ -189,4 +210,4 @@ def get_key(service_name: str, include_shared: bool = True) -> bytes:
     return key
 
 
-__all__ = ["get_key", "key_reinitialization"]
+__all__ = ["get_key", "key_reinitialization", "KeyConfigurationError"]

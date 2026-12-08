@@ -350,7 +350,7 @@ def _chain_hash_version(prev: str, agent: str, request: str, result: str,
     return 0
 
 
-def verify_export_entries(entries, head) -> dict:
+def _verify_export_entries_impl(entries, head) -> dict:
     """Verify exported audit rows against the signed chain head.
 
     Export verification must not silently supply missing metadata. In
@@ -431,6 +431,25 @@ def verify_export_entries(entries, head) -> dict:
         return result
     result["ok"] = True
     return result
+
+
+def verify_export_entries(entries, head) -> dict:
+    from guardian_ai.kms import KeyConfigurationError
+    try:
+        result = _verify_export_entries_impl(entries, head)
+    except KeyConfigurationError as e:
+        result = {
+            "ok": False, "broken_at": None,
+            "entries": len(entries) if isinstance(entries, list) else 0,
+            "legacy_hash_rows": 0, "v2_hash_rows": 0, "v3_hash_rows": 0,
+            "authenticated_fields": ["agent", "request", "result", "timestamp"],
+            "metadata_fields": ["id", "latency_ms"],
+            "metadata_authenticated_rows": 0,
+            "metadata_unauthenticated_rows": 0,
+            "key_configuration_error": True,
+            "reason": str(e),
+        }
+    return _with_key_reinitialization_notice(result)
 
 
 def _legacy_chain_hash(prev: str, agent: str, request: str, result: str,
@@ -1069,26 +1088,49 @@ def audit_log(conn: sqlite3.Connection, agent: str, request: str,
         return cur.lastrowid
 
 
-def _with_key_reinitialization_notice(result: dict) -> dict:
-    if result.get("ok"):
-        return result
+def _key_reinitialization_notices() -> dict:
     from guardian_ai.kms import key_reinitialization
-    notice = key_reinitialization("audit_chain")
-    if not notice:
+    notices = {}
+    for service in ("audit_chain", "audit_chain_highwater"):
+        notice = key_reinitialization(service)
+        if notice:
+            notices[service] = notice
+    return notices
+
+
+def _with_key_reinitialization_notice(result: dict) -> dict:
+    notices = _key_reinitialization_notices()
+    if not notices:
         return result
     result["key_reinitialized"] = True
-    if notice.get("reinitialized_at"):
-        result["key_reinitialized_at"] = notice["reinitialized_at"]
-    if notice.get("backup_file"):
-        result["key_backup_file"] = notice["backup_file"]
-    if notice.get("backup_path"):
-        result["key_backup_path"] = notice["backup_path"]
+    result["reinitialized_keys"] = sorted(notices)
+    notice = notices.get("audit_chain")
+    if notice:
+        if notice.get("reinitialized_at"):
+            result["key_reinitialized_at"] = notice["reinitialized_at"]
+        if notice.get("backup_file"):
+            result["key_backup_file"] = notice["backup_file"]
+        if notice.get("backup_path"):
+            result["key_backup_path"] = notice["backup_path"]
+    if result.get("ok"):
+        services = ", ".join(sorted(notices))
+        result.update(
+            ok=False, broken_at=None,
+            reason="key reinitialization is recorded for "
+                   f"{services} - the current chain can authenticate "
+                   "only under replacement key material, so continuity "
+                   "before the replacement cannot be verified")
+        return result
     evidence = []
-    if notice.get("backup_file"):
+    if notice and notice.get("backup_file"):
         evidence.append(f"backup: {notice['backup_file']}")
-    if notice.get("marker_file"):
+    if notice and notice.get("marker_file"):
         evidence.append(f"record: {notice['marker_file']}")
-    detail = "audit_chain key reinitialization is recorded"
+    if notice:
+        detail = "audit_chain key reinitialization is recorded"
+    else:
+        detail = ("key reinitialization is recorded for "
+                  + ", ".join(sorted(notices)))
     if evidence:
         detail += " (" + ", ".join(evidence) + ")"
     result["reason"] = (
@@ -1126,7 +1168,7 @@ def _audit_id_gap(conn: sqlite3.Connection, rows: list):
     return {"count": missing_count, "first": first_missing}
 
 
-def verify_audit_chain(conn: sqlite3.Connection) -> dict:
+def _verify_audit_chain_impl(conn: sqlite3.Connection) -> dict:
     """Recompute the whole chain + the authenticated head. Returns
     {'ok': bool, 'broken_at': id|None}. The chain_state check catches
     truncation: deleting the newest rows leaves a valid-looking chain but
@@ -1227,6 +1269,16 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
          **highwater_info,
          "reason": f"{bad} forged work-record row(s) - invalid "
                    "signature" if bad else None})
+
+
+def verify_audit_chain(conn: sqlite3.Connection) -> dict:
+    from guardian_ai.kms import KeyConfigurationError
+    try:
+        return _verify_audit_chain_impl(conn)
+    except KeyConfigurationError as e:
+        return {"ok": False, "broken_at": None,
+                "key_configuration_error": True,
+                "reason": str(e)}
 
 
 def verify_backup_chain(backup_conn: sqlite3.Connection,

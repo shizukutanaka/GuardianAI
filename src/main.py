@@ -356,7 +356,18 @@ def main() -> None:
         return
     router = Router()
     executor = Executor()
-    conn = init_database()
+    from guardian_ai.kms import KeyConfigurationError
+    try:
+        conn = init_database()
+    except KeyConfigurationError as e:
+        if "--json" in sys.argv[1:]:
+            import json as _json
+            print(_json.dumps({"ok": False,
+                               "key_configuration_error": True,
+                               "reason": str(e)}, ensure_ascii=False))
+        else:
+            print(f"key configuration error: {e}", file=sys.stderr)
+        return
     # 'guardianai <command>' runs one command and exits - the --json
     # surface is only scriptable when argv reaches it (piping the REPL
     # also works but is ugly). No argv -> interactive REPL as before.
