@@ -90,6 +90,36 @@ def _connection_revision(conn):
     return (conn, data_version, conn.total_changes)
 
 
+def _highwater_scope():
+    """Fingerprint of the high-water inputs verify_audit_chain reads
+    OUTSIDE the main database: the separate high-water store, its
+    independent signing key, and the v2-activation evidence files. None
+    of these writes touch the main database file, so the database
+    revision alone cannot expire a result they invalidate - an
+    out-of-band store edit or key replacement must not inherit the
+    verification result produced before it."""
+    from guardian_ai.db import (_chain_highwater_store,
+                                _chain_highwater_key_file,
+                                _chain_highwater_v2_marker)
+    store = _chain_highwater_store()
+    exists = store.exists()
+    content = None
+    if exists:
+        try:
+            content = hashlib.sha256(store.read_bytes()).hexdigest()
+        except OSError:
+            content = None
+    try:
+        from guardian_ai.kms import get_key
+        key_fp = _audit_key_fingerprint(
+            get_key("audit_chain_highwater", include_shared=False))
+    except Exception:
+        key_fp = None
+    return (exists, content, key_fp,
+            _chain_highwater_key_file().exists(),
+            _chain_highwater_v2_marker().exists())
+
+
 def _cached_chain_verification(conn, audit_key: bytes) -> dict:
     global _chain_verify_cache
     from guardian_ai.db import _main_database_path
@@ -97,12 +127,14 @@ def _cached_chain_verification(conn, audit_key: bytes) -> dict:
         "SELECT row_count, head, state_hmac FROM chain_state "
         "WHERE id = 1").fetchone()
     scope = (_audit_key_fingerprint(audit_key),
-             _main_database_path(conn), state, _connection_revision(conn))
+             _main_database_path(conn), state, _connection_revision(conn),
+             _highwater_scope())
     cached = _chain_verify_cache
     if cached.get("scope") == scope:
         return cached["result"]
     result = verify_audit_chain(conn)
-    if _connection_revision(conn) == scope[3]:
+    if (_connection_revision(conn) == scope[3]
+            and _highwater_scope() == scope[4]):
         _chain_verify_cache = {"scope": scope, "result": result}
     return result
 
