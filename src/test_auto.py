@@ -2258,6 +2258,50 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "restore_overwrite_fork_highwater": HEADER + """
+def test():
+    import shutil, tempfile
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                verify_audit_chain)
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                live_path = os.path.join(td, 'restore-overwrite.db')
+                live = init_database(live_path)
+                audit_log(live, 'general', 'original-1', 'result-1')
+                backup = backup_database(live, out_dir=td)
+                audit_log(live, 'general', 'original-2', 'result-2')
+                audit_log(live, 'general', 'original-3', 'result-3')
+                live.close()
+
+                shutil.copyfile(backup, live_path)
+                restored = init_database(live_path)
+                audit_log(restored, 'general', 'fork-2', 'result-f2')
+                audit_log(restored, 'general', 'fork-3', 'result-f3')
+                at_anchor = verify_audit_chain(restored)
+                assert at_anchor['ok'] is False, at_anchor
+                assert at_anchor['rollback_detected'] is True, at_anchor
+
+                audit_log(restored, 'general', 'fork-4', 'result-f4')
+                beyond_anchor = verify_audit_chain(restored)
+                assert beyond_anchor['ok'] is False, beyond_anchor
+                assert beyond_anchor['rollback_detected'] is True, beyond_anchor
+                assert beyond_anchor['highwater_tip_id'] == 3, beyond_anchor
+                assert 'missing or replaced' in beyond_anchor['reason'], beyond_anchor
+                requests = [r[0] for r in restored.execute(
+                    'SELECT request FROM audit_logs ORDER BY id').fetchall()]
+                assert requests == ['original-1', 'fork-2', 'fork-3', 'fork-4']
+                restored.close()
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
