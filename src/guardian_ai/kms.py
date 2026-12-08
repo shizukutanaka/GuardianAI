@@ -60,8 +60,11 @@ def key_reinitialization(service_name: str) -> Optional[dict]:
     }
 
 
-def _env_key(service_name: str) -> Optional[bytes]:
-    for var in (f"KEY_{service_name.upper()}", "KEY"):
+def _env_key(service_name: str, include_shared: bool = True) -> Optional[bytes]:
+    variables = [f"KEY_{service_name.upper()}"]
+    if include_shared:
+        variables.append("KEY")
+    for var in variables:
         raw = env(var)
         if not raw:
             continue
@@ -138,9 +141,9 @@ def _write_key_file(path: Path, key: bytes) -> None:
         os.chmod(path, 0o600)
 
 
-def get_key(service_name: str) -> bytes:
+def get_key(service_name: str, include_shared: bool = True) -> bytes:
     """Return the persistent 32-byte key for a service, creating it if needed."""
-    key = _env_key(service_name)
+    key = _env_key(service_name, include_shared=include_shared)
     if key:
         return key
 
