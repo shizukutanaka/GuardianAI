@@ -1192,6 +1192,76 @@ def test():
         srv.server_close()
 """ + FOOTER,
 
+    "webui_decrypt_key_mismatch": HEADER + """
+import json, subprocess, tempfile, threading, urllib.request, urllib.error
+def test():
+    names = ('GUARDIANAI_KEY_SHIELDAI', 'SHIELDAI_KEY_SHIELDAI',
+             'GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    srv = None
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            env_a = os.path.join(root, 'env-a')
+            env_b = os.path.join(root, 'env-b')
+            os.makedirs(env_a)
+            os.makedirs(env_b)
+            os.environ['GUARDIANAI_DATA_DIR'] = env_a
+            from guardian_ai.db import init_database, audit_log, export_audit
+            conn = init_database(os.path.join(env_a, 'source.db'))
+            audit_log(conn, 'general', 'export probe', 'export result')
+            export_path = export_audit(conn, out_dir=root)
+            conn.close()
+
+            os.environ['GUARDIANAI_DATA_DIR'] = env_b
+            missing_key = os.path.join(env_b, '.shield_keys', 'shieldai.key')
+            assert not os.path.exists(missing_key)
+
+            from http.server import ThreadingHTTPServer
+            import guardian_ai.webui as w
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), w._Handler)
+            srv.token = 'test-tok'
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            body = json.dumps({'path': export_path}).encode()
+            req = urllib.request.Request(
+                f'http://127.0.0.1:{port}/api/decrypt', data=body,
+                headers={'Content-Type': 'application/json',
+                         'X-Token': 'test-tok'}, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - localhost test server
+                    status = resp.status
+                    payload = json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                raise AssertionError(
+                    f'key-mismatch decrypt returned HTTP {e.code}: {e.read()!r}')
+            assert status == 200, status
+            assert payload['ok'] is False, payload
+            assert 'key missing/different' in payload['reason'], payload
+            assert 'error' not in payload, payload
+
+            src_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+            cli = subprocess.run(
+                [sys.executable, os.path.join(src_dir, 'main.py'),
+                 'decrypt', '--json', export_path],
+                capture_output=True, text=True, timeout=30,
+                env=os.environ.copy())
+            assert cli.returncode == 0, cli.stderr
+            cli_payload = json.loads(cli.stdout)
+            assert cli_payload['ok'] is False, cli_payload
+            assert 'key missing/different' in cli_payload['reason'], cli_payload
+            assert 'error' not in cli_payload, cli_payload
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "ui_url_perm": HEADER + """
 def test():
     import stat, tempfile

@@ -1041,7 +1041,15 @@ class _Handler(BaseHTTPRequestHandler):
                     {"error": "request body must be a JSON object"}))
                 return
             path = Path(str(payload.get("path", "")).strip())
-            raw = Encryption().decrypt(path.read_text(encoding="utf-8"))
+            try:
+                raw = Encryption().decrypt(path.read_text(encoding="utf-8"))
+            except ValueError:
+                self._send(200, json.dumps(
+                    {"ok": False,
+                     "reason": "export cannot be authenticated - key "
+                               "missing/different or file tampered/invalid"},
+                    ensure_ascii=False))
+                return
             try:
                 data = json.loads(raw)
             except ValueError:
