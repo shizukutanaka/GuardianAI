@@ -240,6 +240,7 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
         row_count = conn.execute(
             "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
         _record_chain_highwater(conn, tip[0], row_count, tip[1])
+    _anchor_work_signing_boundaries(conn)
     return conn
 
 
@@ -587,6 +588,194 @@ def _chain_highwater_hmac(db_path: str, tip_id: int, row_count: int,
     body = b"guardianai-audit-chain-highwater-v1\0" + b"".join(
         _length_prefixed(part) for part in parts)
     return _hmac_sha256(body)
+
+
+_WORK_TABLES = ("tasks", "task_queue")
+
+
+def _check_work_table(table_name: str) -> None:
+    if table_name not in _WORK_TABLES:
+        raise ValueError(f"unknown work-record table: {table_name}")
+
+
+def _work_legacy_ids_digest(ids) -> str:
+    body = b"guardianai-work-legacy-ids-v1\0" + b"".join(
+        _length_prefixed(str(row_id)) for row_id in ids)
+    return hashlib.sha256(body).hexdigest()
+
+
+def _work_signing_boundary_hmac(db_path: str, table_name: str,
+                                first_signed_id: int, legacy_count: int,
+                                legacy_ids_digest: str) -> str:
+    parts = (db_path, table_name, str(first_signed_id),
+             str(legacy_count), legacy_ids_digest)
+    body = b"guardianai-work-signing-boundary-v1\0" + b"".join(
+        _length_prefixed(part) for part in parts)
+    return _hmac_sha256(body)
+
+
+def _unsigned_work_ids_before(conn: sqlite3.Connection, table_name: str,
+                              row_id: int) -> list:
+    _check_work_table(table_name)
+    return [r[0] for r in conn.execute(
+        f"SELECT id FROM {table_name} WHERE row_hmac IS NULL AND id < ? "
+        "ORDER BY id", (row_id,)).fetchall()]
+
+
+def _record_work_signing_boundary(conn: sqlite3.Connection,
+                                  table_name: str, signed_id: int) -> bool:
+    _check_work_table(table_name)
+    db_path = _main_database_path(conn)
+    if not db_path or not isinstance(signed_id, int) \
+            or isinstance(signed_id, bool):
+        return False
+    hw = None
+    try:
+        store = _chain_highwater_store()
+        store.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(store.parent, 0o700)
+            except OSError:
+                pass
+        hw = sqlite3.connect(str(store), timeout=5)
+        hw.execute("PRAGMA busy_timeout=5000")
+        hw.execute("""
+            CREATE TABLE IF NOT EXISTS work_signing_boundary (
+                db_path TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                first_signed_id INTEGER NOT NULL,
+                legacy_count INTEGER NOT NULL,
+                legacy_ids_digest TEXT NOT NULL,
+                row_hmac TEXT NOT NULL,
+                PRIMARY KEY (db_path, table_name)
+            )
+        """)
+        first = signed_id
+        existing = hw.execute(
+            "SELECT first_signed_id, legacy_count, legacy_ids_digest, "
+            "row_hmac FROM work_signing_boundary "
+            "WHERE db_path = ? AND table_name = ?",
+            (db_path, table_name)).fetchone()
+        if existing:
+            old_first, old_count, old_digest, old_mac = existing
+            valid_shape = (isinstance(old_first, int)
+                           and not isinstance(old_first, bool)
+                           and isinstance(old_count, int)
+                           and not isinstance(old_count, bool)
+                           and isinstance(old_digest, str)
+                           and isinstance(old_mac, str))
+            expected = (_work_signing_boundary_hmac(
+                db_path, table_name, old_first, old_count, old_digest)
+                if valid_shape else "")
+            if not valid_shape or not hmac.compare_digest(old_mac, expected):
+                return False
+            if signed_id >= old_first:
+                return True
+            first = signed_id
+        legacy_ids = _unsigned_work_ids_before(conn, table_name, first)
+        legacy_count = len(legacy_ids)
+        legacy_digest = _work_legacy_ids_digest(legacy_ids)
+        mac = _work_signing_boundary_hmac(
+            db_path, table_name, first, legacy_count, legacy_digest)
+        hw.execute(
+            "INSERT INTO work_signing_boundary "
+            "(db_path, table_name, first_signed_id, legacy_count, "
+            "legacy_ids_digest, row_hmac) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(db_path, table_name) DO UPDATE SET "
+            "first_signed_id=excluded.first_signed_id, "
+            "legacy_count=excluded.legacy_count, "
+            "legacy_ids_digest=excluded.legacy_ids_digest, "
+            "row_hmac=excluded.row_hmac "
+            "WHERE excluded.first_signed_id < "
+            "work_signing_boundary.first_signed_id",
+            (db_path, table_name, first, legacy_count, legacy_digest, mac))
+        hw.commit()
+        if os.name != "nt":
+            os.chmod(store, 0o600)
+        return True
+    except Exception:
+        return False
+    finally:
+        if hw is not None:
+            hw.close()
+
+
+def _anchor_work_signing_boundaries(conn: sqlite3.Connection) -> None:
+    for table in _WORK_TABLES:
+        try:
+            row = conn.execute(
+                f"SELECT MIN(id) FROM {table} WHERE row_hmac IS NOT NULL"
+            ).fetchone()
+        except sqlite3.Error:
+            continue
+        if row and row[0] is not None:
+            _record_work_signing_boundary(conn, table, row[0])
+
+
+def _read_work_signing_boundary(conn: sqlite3.Connection, table_name: str):
+    _check_work_table(table_name)
+    db_path = _main_database_path(conn)
+    if not db_path:
+        return None, None
+    store = _chain_highwater_store()
+    if not store.exists():
+        return None, None
+    hw = None
+    try:
+        hw = sqlite3.connect(store.resolve().as_uri() + "?mode=ro",
+                             uri=True, timeout=5)
+        exists = hw.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='work_signing_boundary'").fetchone()
+        if not exists:
+            return None, None
+        row = hw.execute(
+            "SELECT first_signed_id, legacy_count, legacy_ids_digest, "
+            "row_hmac FROM work_signing_boundary "
+            "WHERE db_path = ? AND table_name = ?",
+            (db_path, table_name)).fetchone()
+    except sqlite3.Error as e:
+        return None, ("work-record signing boundary store is unreadable: "
+                      f"{e}")
+    finally:
+        if hw is not None:
+            hw.close()
+    if not row:
+        return None, None
+    first, count, digest, mac = row
+    valid_shape = (isinstance(first, int) and not isinstance(first, bool)
+                   and isinstance(count, int) and not isinstance(count, bool)
+                   and isinstance(digest, str) and isinstance(mac, str))
+    expected = (_work_signing_boundary_hmac(
+        db_path, table_name, first, count, digest) if valid_shape else "")
+    if not valid_shape or not hmac.compare_digest(mac, expected):
+        return None, ("work-record signing boundary signature invalid - "
+                      "the boundary store was modified or the audit key "
+                      "changed")
+    return {"first_signed_id": first, "legacy_count": count,
+            "legacy_ids_digest": digest}, None
+
+
+def _work_integrity_context(conn: sqlite3.Connection, table_name: str) -> dict:
+    current_first = conn.execute(
+        f"SELECT MIN(id) FROM {table_name} WHERE row_hmac IS NOT NULL"
+    ).fetchone()[0]
+    boundary, error = _read_work_signing_boundary(conn, table_name)
+    starts = [value for value in (
+        current_first,
+        boundary["first_signed_id"] if boundary else None)
+        if value is not None]
+    legacy_mismatch = False
+    if boundary:
+        ids = _unsigned_work_ids_before(
+            conn, table_name, boundary["first_signed_id"])
+        legacy_mismatch = (
+            len(ids) != boundary["legacy_count"]
+            or _work_legacy_ids_digest(ids) != boundary["legacy_ids_digest"])
+    return {"first_signed": min(starts) if starts else None,
+            "boundary_error": error,
+            "legacy_mismatch": legacy_mismatch}
 
 
 def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
@@ -1026,29 +1215,31 @@ def verify_backup_chain(backup_conn: sqlite3.Connection,
 
 def _forged_work_records(conn: sqlite3.Connection) -> int:
     """Count work-record rows (tasks + task_queue) whose HMAC signature
-    is invalid, plus unsigned rows newer than the last signed one -
+    is invalid, plus unsigned rows inside the authenticated signing range -
     i.e. forged INSERTs that could not produce a valid signature."""
     bad = 0
+    contexts = {table: _work_integrity_context(conn, table)
+                for table in _WORK_TABLES}
     for tid, agent, st, pri, sig in conn.execute(
             "SELECT task_id, agent, status, priority, row_hmac "
             "FROM task_queue WHERE row_hmac IS NOT NULL").fetchall():
         if sig != _task_hmac(tid, agent, st, pri):
             bad += 1
-    bad += conn.execute(
-        "SELECT COUNT(*) FROM task_queue WHERE row_hmac IS NULL "
-        "AND id > COALESCE((SELECT MAX(id) FROM task_queue "
-        "WHERE row_hmac IS NOT NULL), 9223372036854775807)"
-    ).fetchone()[0]
     for ag, pri, desc, eid, sig in conn.execute(
             "SELECT agent, priority, description, audit_entry_id, "
             "row_hmac FROM tasks WHERE row_hmac IS NOT NULL").fetchall():
         if sig != _row_hmac(ag, pri, desc, eid):
             bad += 1
-    bad += conn.execute(
-        "SELECT COUNT(*) FROM tasks WHERE row_hmac IS NULL "
-        "AND id > COALESCE((SELECT MAX(id) FROM tasks "
-        "WHERE row_hmac IS NOT NULL), 9223372036854775807)"
-    ).fetchone()[0]
+    for table, ctx in contexts.items():
+        if ctx["boundary_error"]:
+            bad += 1
+        if ctx["legacy_mismatch"]:
+            bad += 1
+        first_signed = ctx["first_signed"]
+        if first_signed is not None:
+            bad += conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE row_hmac IS NULL "
+                "AND id >= ?", (first_signed,)).fetchone()[0]
     return bad
 
 
@@ -1056,6 +1247,15 @@ def _forged_rows(conn: sqlite3.Connection) -> list:
     """List the forged work-record rows so a 'forged: N' count can be
     investigated - a count alone can't show WHICH rows were fabricated."""
     out = []
+    contexts = {table: _work_integrity_context(conn, table)
+                for table in _WORK_TABLES}
+    for table, ctx in contexts.items():
+        if ctx["boundary_error"]:
+            out.append({"table": table, "id": None, "agent": "",
+                        "reason": ctx["boundary_error"]})
+        if ctx["legacy_mismatch"]:
+            out.append({"table": table, "id": None, "agent": "",
+                        "reason": "legacy unsigned-row boundary changed"})
     for rid, tid, agent, st, pri, sig in conn.execute(
             "SELECT id, task_id, agent, status, priority, row_hmac "
             "FROM task_queue ORDER BY id").fetchall():
@@ -1064,14 +1264,13 @@ def _forged_rows(conn: sqlite3.Connection) -> list:
         if sig != _task_hmac(tid, agent, st, pri):
             out.append({"table": "task_queue", "id": rid, "agent": agent,
                         "status": st, "reason": "invalid signature"})
-    last_signed = conn.execute(
-        "SELECT COALESCE(MAX(id),-1) FROM task_queue "
-        "WHERE row_hmac IS NOT NULL").fetchone()[0]
-    for rid, agent in conn.execute(
-            "SELECT id, agent FROM task_queue WHERE row_hmac IS NULL "
-            "AND id > ?", (last_signed,)).fetchall():
-        out.append({"table": "task_queue", "id": rid, "agent": agent,
-                    "reason": "unsigned insert"})
+    first_signed = contexts["task_queue"]["first_signed"]
+    if first_signed is not None:
+        for rid, agent in conn.execute(
+                "SELECT id, agent FROM task_queue WHERE row_hmac IS NULL "
+                "AND id >= ?", (first_signed,)).fetchall():
+            out.append({"table": "task_queue", "id": rid, "agent": agent,
+                        "reason": "unsigned insert"})
     for rid, ag, pri, desc, eid, sig in conn.execute(
             "SELECT id, agent, priority, description, audit_entry_id, "
             "row_hmac FROM tasks ORDER BY id").fetchall():
@@ -1080,14 +1279,13 @@ def _forged_rows(conn: sqlite3.Connection) -> list:
         if sig != _row_hmac(ag, pri, desc, eid):
             out.append({"table": "tasks", "id": rid, "agent": ag,
                         "description": desc, "reason": "invalid signature"})
-    ts_signed = conn.execute(
-        "SELECT COALESCE(MAX(id),-1) FROM tasks "
-        "WHERE row_hmac IS NOT NULL").fetchone()[0]
-    for rid, agent in conn.execute(
-            "SELECT id, agent FROM tasks WHERE row_hmac IS NULL "
-            "AND id > ?", (ts_signed,)).fetchall():
-        out.append({"table": "tasks", "id": rid, "agent": agent,
-                    "reason": "unsigned insert"})
+    first_signed = contexts["tasks"]["first_signed"]
+    if first_signed is not None:
+        for rid, agent in conn.execute(
+                "SELECT id, agent FROM tasks WHERE row_hmac IS NULL "
+                "AND id >= ?", (first_signed,)).fetchall():
+            out.append({"table": "tasks", "id": rid, "agent": agent,
+                        "reason": "unsigned insert"})
     return out
 
 
@@ -1136,6 +1334,7 @@ def record_tasks(conn: sqlite3.Connection, agent: str, complexity: str,
             (tid, agent, status, priority,
              _task_hmac(tid, agent, status, priority)))
     conn.commit()
+    _anchor_work_signing_boundaries(conn)
 
 
 def _prune_rotated_files(directory, pattern: str, keep: int = 10) -> None:

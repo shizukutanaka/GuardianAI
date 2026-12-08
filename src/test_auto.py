@@ -2626,6 +2626,103 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "work_signing_boundary_reinsert": HEADER + """
+def test():
+    import os, tempfile
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai.db import (init_database, audit_log, record_tasks,
+                                        verify_audit_chain, _forged_rows)
+
+            conn = init_database(os.path.join(td, 'signed.db'))
+            entry_id = audit_log(conn, 'general', 'boundary probe', 'result')
+            record_tasks(conn, 'general', 'simple',
+                         [{'type': 'think', 'description': 'legitimate step'}],
+                         [{'step': 'think', 'status': 'ok'}],
+                         audit_entry_id=entry_id)
+            clean = verify_audit_chain(conn)
+            assert clean['ok'] is True and clean['forged_tasks'] == 0, clean
+
+            for trig in ('tasks_no_update', 'tasks_no_delete',
+                         'queue_no_update', 'queue_no_delete'):
+                conn.execute(f'DROP TRIGGER IF EXISTS {trig}')
+            conn.execute('DELETE FROM task_queue')
+            conn.execute('DELETE FROM tasks')
+            conn.execute(
+                'INSERT INTO tasks (id, agent, priority, description, '
+                'audit_entry_id, row_hmac) VALUES (?, ?, ?, ?, ?, NULL)',
+                (1, 'general', 'medium', 'forged replacement step', entry_id))
+            conn.execute(
+                'INSERT INTO task_queue (id, task_id, agent, status, priority, '
+                'row_hmac) VALUES (?, ?, ?, ?, ?, NULL)',
+                (1, 1, 'general', 'done', 'medium'))
+            conn.commit()
+            conn.executescript('''
+            CREATE TRIGGER IF NOT EXISTS queue_no_update
+            BEFORE UPDATE ON task_queue
+            BEGIN SELECT RAISE(ABORT, 'task_queue is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS queue_no_delete
+            BEFORE DELETE ON task_queue
+            BEGIN SELECT RAISE(ABORT, 'task_queue is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS tasks_no_update
+            BEFORE UPDATE ON tasks
+            BEGIN SELECT RAISE(ABORT, 'tasks is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS tasks_no_delete
+            BEFORE DELETE ON tasks
+            BEGIN SELECT RAISE(ABORT, 'tasks is append-only'); END;
+            ''')
+            forged = verify_audit_chain(conn)
+            assert forged['ok'] is False, forged
+            assert forged['forged_tasks'] == 2, forged
+            assert forged['triggers_missing'] == [], forged
+            rows = _forged_rows(conn)
+            unsigned = {(r.get('table'), r.get('id'), r.get('reason'))
+                        for r in rows}
+            assert ('tasks', 1, 'unsigned insert') in unsigned, rows
+            assert ('task_queue', 1, 'unsigned insert') in unsigned, rows
+            conn.close()
+
+            legacy = init_database(os.path.join(td, 'legacy.db'))
+            legacy.execute(
+                'INSERT INTO tasks (id, agent, priority, description, '
+                'audit_entry_id, row_hmac) VALUES (1, ?, ?, ?, NULL, NULL)',
+                ('general', 'medium', 'legacy unsigned task'))
+            legacy.execute(
+                'INSERT INTO task_queue (id, task_id, agent, status, priority, '
+                'row_hmac) VALUES (1, 1, ?, ?, ?, NULL)',
+                ('general', 'done', 'medium'))
+            legacy.commit()
+            entry_id = audit_log(legacy, 'general', 'legacy boundary', 'result')
+            record_tasks(legacy, 'general', 'simple',
+                         [{'type': 'think', 'description': 'first signed step'}],
+                         [{'step': 'think', 'status': 'ok'}],
+                         audit_entry_id=entry_id)
+            clean_legacy = verify_audit_chain(legacy)
+            assert clean_legacy['ok'] is True, clean_legacy
+            assert clean_legacy['forged_tasks'] == 0, clean_legacy
+
+            legacy.execute(
+                'INSERT INTO tasks (id, agent, priority, description, '
+                'audit_entry_id, row_hmac) VALUES (-100, ?, ?, ?, NULL, NULL)',
+                ('general', 'medium', 'forged low-id insert'))
+            legacy.commit()
+            low_id = verify_audit_chain(legacy)
+            assert low_id['ok'] is False, low_id
+            assert low_id['forged_tasks'] == 1, low_id
+            assert any(r.get('reason') == 'legacy unsigned-row boundary changed'
+                       for r in _forged_rows(legacy)), _forged_rows(legacy)
+            legacy.close()
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
