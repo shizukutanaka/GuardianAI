@@ -664,6 +664,43 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "restore_structural_corruption_verify": HEADER + """
+def test():
+    import os, shutil, tempfile
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                verify_audit_chain)
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            live_path = os.path.join(td, 'shield_ai.db')
+            live = init_database(live_path)
+            audit_log(live, 'general', 'before restore', 'result one')
+            backup = backup_database(live, out_dir=td)
+            live.close()
+
+            shutil.copyfile(backup, live_path)
+            raw = bytearray(open(live_path, 'rb').read())
+            raw[32:36] = (999).to_bytes(4, 'big')
+            open(live_path, 'wb').write(raw)
+
+            restored = init_database(live_path)
+            try:
+                quick = restored.execute('PRAGMA quick_check').fetchone()[0]
+                assert quick != 'ok'
+                v = verify_audit_chain(restored)
+            finally:
+                restored.close()
+            assert v['ok'] is False
+            assert 'sqlite quick_check failed' in v['reason']
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "backup_perm": HEADER + """
 def test():
     import os, tempfile
