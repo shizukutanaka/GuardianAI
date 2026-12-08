@@ -233,6 +233,13 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
                 os.chmod(db_path, 0o600)
         except OSError:
             pass
+    tip = conn.execute(
+        "SELECT id, chain_hash FROM audit_logs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if tip and tip[1]:
+        row_count = conn.execute(
+            "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        _record_chain_highwater(conn, tip[0], row_count, tip[1])
     return conn
 
 
@@ -477,6 +484,133 @@ def _bootstrap_chain_state(conn: sqlite3.Connection,
         _update_chain_state(conn, commit=commit)
 
 
+def _main_database_path(conn: sqlite3.Connection):
+    try:
+        for _, name, path in conn.execute("PRAGMA database_list"):
+            if name == "main" and path:
+                return str(Path(path).resolve())
+    except (OSError, sqlite3.Error):
+        pass
+    return None
+
+
+def _chain_highwater_store() -> Path:
+    return data_dir() / ".shield_keys" / "audit_chain_highwater.db"
+
+
+def _chain_highwater_hmac(db_path: str, tip_id: int, row_count: int,
+                          head: str) -> str:
+    parts = (db_path, str(tip_id), str(row_count), head)
+    body = b"guardianai-audit-chain-highwater-v1\0" + b"".join(
+        _length_prefixed(part) for part in parts)
+    return _hmac_sha256(body)
+
+
+def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
+                            row_count: int, head: str) -> bool:
+    db_path = _main_database_path(conn)
+    if not db_path:
+        return False
+    hw = None
+    try:
+        store = _chain_highwater_store()
+        store.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(store.parent, 0o700)
+            except OSError:
+                pass
+        hw = sqlite3.connect(str(store), timeout=5)
+        hw.execute("PRAGMA busy_timeout=5000")
+        hw.execute("""
+            CREATE TABLE IF NOT EXISTS chain_highwater (
+                db_path TEXT PRIMARY KEY,
+                tip_id INTEGER NOT NULL,
+                row_count INTEGER NOT NULL,
+                head TEXT NOT NULL,
+                row_hmac TEXT NOT NULL
+            )
+        """)
+        mac = _chain_highwater_hmac(db_path, tip_id, row_count, head)
+        hw.execute(
+            "INSERT INTO chain_highwater "
+            "(db_path, tip_id, row_count, head, row_hmac) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(db_path) DO UPDATE SET "
+            "tip_id=excluded.tip_id, row_count=excluded.row_count, "
+            "head=excluded.head, row_hmac=excluded.row_hmac "
+            "WHERE excluded.tip_id > chain_highwater.tip_id",
+            (db_path, tip_id, row_count, head, mac))
+        hw.commit()
+        if os.name != "nt":
+            os.chmod(store, 0o600)
+        return True
+    except Exception:
+        return False
+    finally:
+        if hw is not None:
+            hw.close()
+
+
+def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
+    result = {"ok": True, "highwater_anchor": False}
+    db_path = _main_database_path(conn)
+    if not db_path:
+        result["highwater_anchor"] = None
+        return result
+    store = _chain_highwater_store()
+    if not store.exists():
+        return result
+    hw = None
+    try:
+        hw = sqlite3.connect(store.resolve().as_uri() + "?mode=ro",
+                             uri=True, timeout=5)
+        row = hw.execute(
+            "SELECT tip_id, row_count, head, row_hmac FROM chain_highwater "
+            "WHERE db_path = ?", (db_path,)).fetchone()
+    except sqlite3.Error as e:
+        result.update(ok=False,
+                      reason="audit high-water store is unreadable: "
+                             f"{e}")
+        return result
+    finally:
+        if hw is not None:
+            hw.close()
+    if not row:
+        return result
+    tip_id, row_count, hw_head, mac = row
+    valid_shape = (isinstance(tip_id, int) and not isinstance(tip_id, bool)
+                   and isinstance(row_count, int)
+                   and not isinstance(row_count, bool)
+                   and isinstance(hw_head, str) and isinstance(mac, str))
+    expected = (_chain_highwater_hmac(db_path, tip_id, row_count, hw_head)
+                if valid_shape else "")
+    if not valid_shape or not hmac.compare_digest(mac, expected):
+        result.update(ok=False,
+                      highwater_anchor=True,
+                      key_mismatch_possible=True,
+                      reason="audit high-water signature invalid - the "
+                             "high-water store was modified or the audit "
+                             "key changed")
+        return result
+    result.update(highwater_anchor=True, highwater_tip_id=tip_id,
+                  highwater_row_count=row_count)
+    current_tip = rows[-1][0] if rows else 0
+    if tip_id > current_tip:
+        result.update(ok=False, rollback_detected=True,
+                      reason="audit rows deleted or database rolled back "
+                             "behind the recorded high-water mark")
+        return result
+    if tip_id:
+        stored = conn.execute(
+            "SELECT chain_hash FROM audit_logs WHERE id = ?",
+            (tip_id,)).fetchone()
+        if not stored or stored[0] != hw_head:
+            result.update(ok=False, rollback_detected=True,
+                          reason="recorded high-water audit row is missing "
+                                 "or replaced - rollback or fork detected")
+    return result
+
+
 _chain_lock = threading.Lock()
 
 
@@ -530,10 +664,13 @@ def audit_log(conn: sqlite3.Connection, agent: str, request: str,
             # stale state (which would read as 'tail deleted' - a false
             # tamper report).
             _update_chain_state(conn, commit=False)
+            row_count = conn.execute(
+                "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+        _record_chain_highwater(conn, next_id, row_count, h)
         return cur.lastrowid
 
 
@@ -628,6 +765,12 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": None,
                  "reason": "tail rows deleted or head replaced"})
+    highwater = _verify_chain_highwater(conn, rows)
+    if not highwater.get("ok"):
+        failure = {"ok": False, "broken_at": None}
+        failure.update({k: v for k, v in highwater.items() if k != "ok"})
+        return _with_key_reinitialization_notice(failure)
+    highwater_info = {k: v for k, v in highwater.items() if k != "ok"}
     # The append-only layer is enforcement, not content - verify it is
     # actually present (an attacker could DROP the triggers while the
     # chain stays intact, so reporting its presence is honest).
@@ -648,6 +791,7 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
          "metadata_fields": ["id", "latency_ms"],
          "metadata_authenticated_rows": v3_rows,
          "metadata_unauthenticated_rows": legacy_rows + v2_rows,
+         **highwater_info,
          "reason": f"{bad} forged work-record row(s) - invalid "
                    "signature" if bad else None})
 
@@ -685,15 +829,25 @@ def verify_backup_chain(backup_conn: sqlite3.Connection,
     result["backup_entries"] = bcount
     result["live_entries"] = lcount
 
-    if not live.get("ok"):
+    live_rollback = bool(live.get("rollback_detected"))
+    if not live.get("ok") and not live_rollback:
         result.update(
             ok=False,
             backup_status="live-unverified",
             reason="live audit chain is broken - cannot establish "
                    "whether this backup is current")
         return result
+    if live_rollback:
+        result["live_rollback_detected"] = True
 
     if (bcount, bhead) == (lcount, lhead):
+        if live_rollback:
+            result.update(
+                ok=False, broken_at=None,
+                backup_status="live-rolled-back",
+                reason="live database is behind its recorded high-water "
+                       "mark even though it matches this backup")
+            return result
         result["backup_status"] = "current"
         return result
 
