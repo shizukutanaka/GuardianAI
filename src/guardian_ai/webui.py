@@ -74,10 +74,12 @@ _forged_cache = {"count": -1, "forged": 0}
 
 # Full-chain failure is monotonic for legitimate writes: appending cannot
 # repair an earlier row, and the request gate already requires explicit
-# acknowledgement before writing to a broken chain. Verify once per audit
-# key fingerprint, not every poll; a key change re-verifies because it can
-# either cause or repair a key-boundary failure.
-_chain_verify_cache = {"fingerprint": None, "result": None}
+# acknowledgement before writing to a broken chain. The O(n) walk is
+# therefore cached, but only for the exact authenticated chain boundary it
+# verified. Key rotation, a different database, an append, or a
+# chain_state rewrite must never inherit a result produced for a
+# different verification scope.
+_chain_verify_cache = {"scope": None, "result": None}
 
 
 def _audit_key_fingerprint(key: bytes) -> str:
@@ -86,10 +88,15 @@ def _audit_key_fingerprint(key: bytes) -> str:
 
 def _cached_chain_verification(conn, audit_key: bytes) -> dict:
     global _chain_verify_cache
-    fingerprint = _audit_key_fingerprint(audit_key)
-    if _chain_verify_cache.get("fingerprint") != fingerprint:
+    from guardian_ai.db import _main_database_path
+    state = conn.execute(
+        "SELECT row_count, head, state_hmac FROM chain_state "
+        "WHERE id = 1").fetchone()
+    scope = (_audit_key_fingerprint(audit_key),
+             _main_database_path(conn), state)
+    if _chain_verify_cache.get("scope") != scope:
         _chain_verify_cache = {
-            "fingerprint": fingerprint,
+            "scope": scope,
             "result": verify_audit_chain(conn),
         }
     return _chain_verify_cache["result"]
@@ -688,10 +695,10 @@ refreshOnce();setInterval(refreshOnce,10000);
 
 def _status_payload(conn, executor):
     """Ambient health for the polling badge. Every poll uses the cheap
-    authenticated tip check; the O(n) full chain walk runs once per audit
-    key fingerprint. That rare re-check matters at a key boundary: after
-    reinitialization, a later acknowledged append can make the new tip
-    self-consistent even though the old entries remain unverifiable."""
+    authenticated tip check; the O(n) full chain walk is reused only while
+    both the audit key and the signed chain boundary are unchanged. An
+    append changes that boundary, so newly written rows cannot be covered
+    by a verification result produced before they existed."""
     try:
         from guardian_ai.kms import get_key
         audit_key = get_key("audit_chain")
