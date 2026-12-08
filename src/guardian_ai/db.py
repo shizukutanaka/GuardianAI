@@ -445,6 +445,16 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     {'ok': bool, 'broken_at': id|None}. The chain_state check catches
     truncation: deleting the newest rows leaves a valid-looking chain but
     a stale count/head that only the key-holder could update."""
+    try:
+        quick = conn.execute("PRAGMA quick_check").fetchone()[0]
+    except sqlite3.Error as e:
+        return {"ok": False, "broken_at": None,
+                "reason": f"sqlite quick_check could not run: {e}"}
+    if quick != "ok":
+        detail = " ".join(str(quick).split())
+        return {"ok": False, "broken_at": None,
+                "sqlite_quick_check": detail,
+                "reason": f"sqlite quick_check failed: {detail}"}
     rows = conn.execute(
         "SELECT id, agent, request, result, timestamp, chain_hash "
         "FROM audit_logs ORDER BY id").fetchall()
