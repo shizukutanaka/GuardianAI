@@ -457,7 +457,9 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
         if expect != stored:
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": rid,
-                 "reason": "row content or chain_hash was modified"})
+                 "key_mismatch_possible": True,
+                 "reason": "row content or chain_hash was modified, "
+                           "or the audit key changed"})
         prev = stored
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
@@ -474,7 +476,9 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
         if shmac != _state_hmac(scount, shead):
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": None,
-                 "reason": "chain_state signature invalid"})
+                 "key_mismatch_possible": True,
+                 "reason": "chain_state signature invalid - the state "
+                           "was modified or the audit key changed"})
         if scount != len(rows) or shead != (prev or ""):
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": None,

@@ -373,7 +373,9 @@ def main() -> None:
     if not one_shot and getattr(sys, "frozen", False):
         one_shot = "ui"
     chain = verify_audit_chain(conn)
-    if not chain.get("ok"):
+    one_shot_verify = (bool(one_shot)
+                       and one_shot.split(None, 1)[0].lower() == "verify")
+    if not chain.get("ok") and not one_shot_verify:
         print(_t(lang, "warn_chain", at=chain.get("broken_at"),
                  reason=chain.get("reason", "")))
         if one_shot:
