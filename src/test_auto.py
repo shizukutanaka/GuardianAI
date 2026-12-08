@@ -2765,7 +2765,7 @@ def test():
                 missing = verify_audit_chain(conn)
                 conn.close()
                 assert missing['ok'] is False, missing
-                assert missing['rollback_detected'] is True, missing
+                assert 'rollback_detected' not in missing, missing
                 assert missing['highwater_missing'] is True, missing
                 assert 'high-water store is missing' in missing['reason'], missing
                 assert not store.exists()
@@ -2799,7 +2799,7 @@ def test():
                 missing_row = verify_audit_chain(conn)
                 conn.close()
                 assert missing_row['ok'] is False, missing_row
-                assert missing_row['rollback_detected'] is True, missing_row
+                assert 'rollback_detected' not in missing_row, missing_row
                 assert missing_row['highwater_missing'] is True, missing_row
                 assert 'high-water record is missing' in missing_row['reason'], missing_row
                 hw = sqlite3.connect(str(store))

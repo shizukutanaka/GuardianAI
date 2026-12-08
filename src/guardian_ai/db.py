@@ -1005,7 +1005,7 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
     if not store.exists():
         if anchored:
             result.update(
-                ok=False, rollback_detected=True, highwater_missing=True,
+                ok=False, highwater_missing=True,
                 reason="audit high-water store is missing after an anchor "
                        "was recorded - rollback evidence was removed")
         return result
@@ -1028,7 +1028,7 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
     if not row:
         if anchored:
             result.update(
-                ok=False, rollback_detected=True, highwater_missing=True,
+                ok=False, highwater_missing=True,
                 reason="audit high-water record is missing after an anchor "
                        "was recorded - rollback evidence was removed")
         return result
