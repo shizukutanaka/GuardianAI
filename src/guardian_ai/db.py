@@ -582,6 +582,41 @@ def _chain_highwater_store() -> Path:
     return data_dir() / ".shield_keys" / "audit_chain_highwater.db"
 
 
+def _chain_highwater_key_file() -> Path:
+    return data_dir() / ".shield_keys" / "audit_chain_highwater.key"
+
+
+def _chain_highwater_v2_marker() -> Path:
+    return data_dir() / ".shield_keys" / "audit_chain_highwater_v2"
+
+
+def _chain_highwater_schema_versioned(hw: sqlite3.Connection) -> bool:
+    cols = {r[1] for r in hw.execute("PRAGMA table_info(chain_highwater)")}
+    return "mac_version" in cols
+
+
+def _chain_highwater_v2_active(schema_versioned: bool) -> bool:
+    """Evidence that this install has used the independent v2 high-water key.
+
+    v1 rows are migration input only before that point. Afterwards the
+    audit-chain-keyed v1 format is a downgrade path: anyone holding a
+    retired audit key could otherwise re-sign a rollback anchor."""
+    return (schema_versioned or _chain_highwater_key_file().exists()
+            or _chain_highwater_v2_marker().exists())
+
+
+def _record_chain_highwater_v2_activation() -> None:
+    try:
+        marker = _chain_highwater_v2_marker()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        if not marker.exists():
+            marker.write_text("1\n", encoding="ascii")
+        if os.name != "nt":
+            os.chmod(marker, 0o600)
+    except OSError:
+        pass
+
+
 def _legacy_chain_highwater_hmac(db_path: str, tip_id: int,
                                  row_count: int, head: str) -> str:
     parts = (db_path, str(tip_id), str(row_count), head)
@@ -601,8 +636,11 @@ def _chain_highwater_hmac(db_path: str, tip_id: int, row_count: int,
 
 
 def _chain_highwater_mac_matches(version: int, db_path: str, tip_id: int,
-                                 row_count: int, head: str, mac: str) -> bool:
+                                 row_count: int, head: str, mac: str,
+                                 *, allow_legacy_v1: bool = False) -> bool:
     if version == 1:
+        if not allow_legacy_v1:
+            return False
         expected = _legacy_chain_highwater_hmac(
             db_path, tip_id, row_count, head)
     elif version == 2:
@@ -846,8 +884,11 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                 pass
         hw = sqlite3.connect(str(store), timeout=5)
         hw.execute("PRAGMA busy_timeout=5000")
+        schema_versioned = _chain_highwater_schema_versioned(hw)
+        allow_legacy_v1 = not _chain_highwater_v2_active(schema_versioned)
         _ensure_chain_highwater_schema(hw)
         existing = _read_chain_highwater_row(hw, db_path)
+        write_v2 = True
         if existing:
             old_tip, old_count, old_head, old_mac, old_version = existing
             valid_shape = (isinstance(old_tip, int)
@@ -860,16 +901,23 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                            and not isinstance(old_version, bool))
             if not valid_shape or not _chain_highwater_mac_matches(
                     old_version, db_path, old_tip, old_count, old_head,
-                    old_mac):
+                    old_mac, allow_legacy_v1=allow_legacy_v1):
                 return False
+            write_v2 = False
             if tip_id > old_tip:
                 anchor = conn.execute(
                     "SELECT chain_hash FROM audit_logs WHERE id = ?",
                     (old_tip,)).fetchone()
                 if not anchor or anchor[0] != old_head:
                     return False
+                write_v2 = True
+            elif (tip_id == old_tip and row_count == old_count
+                  and head == old_head and old_version == 1):
+                write_v2 = True
+        if not write_v2:
+            return True
         mac = _chain_highwater_hmac(db_path, tip_id, row_count, head)
-        hw.execute(
+        cursor = hw.execute(
             "INSERT INTO chain_highwater "
             "(db_path, tip_id, row_count, head, row_hmac, mac_version) "
             "VALUES (?, ?, ?, ?, ?, 2) ON CONFLICT(db_path) DO UPDATE SET "
@@ -883,6 +931,8 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
             "AND chain_highwater.mac_version = 1)",
             (db_path, tip_id, row_count, head, mac))
         hw.commit()
+        if cursor.rowcount:
+            _record_chain_highwater_v2_activation()
         if os.name != "nt":
             os.chmod(store, 0o600)
         return True
@@ -903,9 +953,12 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
     if not store.exists():
         return result
     hw = None
+    allow_legacy_v1 = False
     try:
         hw = sqlite3.connect(store.resolve().as_uri() + "?mode=ro",
                              uri=True, timeout=5)
+        schema_versioned = _chain_highwater_schema_versioned(hw)
+        allow_legacy_v1 = not _chain_highwater_v2_active(schema_versioned)
         row = _read_chain_highwater_row(hw, db_path)
     except sqlite3.Error as e:
         result.update(ok=False,
@@ -925,7 +978,8 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
                    and isinstance(mac_version, int)
                    and not isinstance(mac_version, bool))
     if not valid_shape or not _chain_highwater_mac_matches(
-            mac_version, db_path, tip_id, row_count, hw_head, mac):
+            mac_version, db_path, tip_id, row_count, hw_head, mac,
+            allow_legacy_v1=allow_legacy_v1):
         result.update(ok=False,
                       highwater_anchor=True,
                       key_mismatch_possible=True,
