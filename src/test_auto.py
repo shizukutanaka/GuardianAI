@@ -2258,6 +2258,72 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "chain_reanchored_id_gap": HEADER + """
+def test():
+    import tempfile
+    from pathlib import Path
+    from guardian_ai.db import init_database, audit_log, verify_audit_chain
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            highwater = (Path(keydir) / '.shield_keys' /
+                         'audit_chain_highwater.db')
+
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'reanchored.db')
+                conn = init_database(path)
+                for i in range(4):
+                    audit_log(conn, 'general', f'req{i}', f'res{i}')
+                assert highwater.exists()
+                highwater.unlink()
+                conn.execute('DROP TRIGGER IF EXISTS audit_no_delete')
+                conn.execute('DELETE FROM audit_logs WHERE id IN (3, 4)')
+                conn.commit()
+                audit_log(conn, 'general', 'post-delete', 'result')
+                ids = [r[0] for r in conn.execute(
+                    'SELECT id FROM audit_logs ORDER BY id').fetchall()]
+                assert ids == [1, 2, 5], ids
+                conn.close()
+
+                conn = init_database(path)
+                v = verify_audit_chain(conn)
+                assert v['ok'] is False, v
+                assert v['broken_at'] == 3, v
+                assert v['missing_audit_rows'] == 2, v
+                assert 'missing from the id sequence' in v['reason'], v
+                conn.close()
+
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'empty-replay.db')
+                conn = init_database(path)
+                empty_state = conn.execute(
+                    'SELECT row_count, head, state_hmac FROM chain_state '
+                    'WHERE id=1').fetchone()
+                for i in range(2):
+                    audit_log(conn, 'general', f'req{i}', f'res{i}')
+                if highwater.exists():
+                    highwater.unlink()
+                conn.execute('DROP TRIGGER IF EXISTS audit_no_delete')
+                conn.execute('DELETE FROM audit_logs')
+                conn.execute(
+                    'UPDATE chain_state SET row_count=?, head=?, state_hmac=? '
+                    'WHERE id=1', empty_state)
+                conn.commit()
+                v = verify_audit_chain(conn)
+                assert v['ok'] is False, v
+                assert v['broken_at'] == 1, v
+                assert v['missing_audit_rows'] == 2, v
+                assert 'missing from the id sequence' in v['reason'], v
+                conn.close()
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "restore_overwrite_fork_highwater": HEADER + """
 def test():
     import shutil, tempfile
