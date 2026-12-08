@@ -1766,6 +1766,63 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "audit_env_key_rotation_cli_verify": HEADER + """
+def test():
+    import base64, json, subprocess, tempfile
+    key1 = base64.b64encode(b'A' * 32).decode()
+    key2 = base64.b64encode(b'B' * 32).decode()
+    key_names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+                 'GUARDIANAI_KEY', 'SHIELDAI_KEY')
+    with tempfile.TemporaryDirectory() as td:
+        base_env = os.environ.copy()
+        for name in key_names:
+            base_env.pop(name, None)
+        base_env['GUARDIANAI_DATA_DIR'] = td
+        env1 = dict(base_env)
+        env1['GUARDIANAI_KEY_AUDIT_CHAIN'] = key1
+        env2 = dict(base_env)
+        env2['GUARDIANAI_KEY_AUDIT_CHAIN'] = key2
+
+        src_dir = os.path.abspath(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), '..'))
+        main_py = os.path.join(src_dir, 'main.py')
+        create = ("import sys; sys.path.insert(0, %r); "
+                  "from guardian_ai.db import init_database, audit_log; "
+                  "conn = init_database(); "
+                  "audit_log(conn, 'general', 'pre-rotation request', "
+                  "'pre-rotation result'); conn.close()" % src_dir)
+        cp = subprocess.run([sys.executable, '-c', create], env=env1,
+                            text=True, capture_output=True, timeout=30)
+        assert cp.returncode == 0, cp.stderr
+
+        def verify_json(env, *args):
+            return subprocess.run(
+                [sys.executable, main_py, 'verify', *args, '--json'],
+                env=env, text=True, capture_output=True, timeout=30)
+
+        before = verify_json(env1)
+        assert before.returncode == 0, before.stderr
+        assert json.loads(before.stdout)['ok'] is True
+
+        rotated = verify_json(env2)
+        assert rotated.returncode == 0, rotated.stderr
+        assert rotated.stderr == '', rotated.stderr
+        payload = json.loads(rotated.stdout)
+        assert payload['ok'] is False
+        assert payload['broken_at'] == 1
+        assert payload['key_mismatch_possible'] is True
+        assert 'row content or chain_hash was modified' in payload['reason']
+        assert 'audit key changed' in payload['reason']
+
+        db_path = os.path.join(td, 'shield_ai.db')
+        backup = verify_json(env2, db_path)
+        assert backup.returncode == 0, backup.stderr
+        backup_payload = json.loads(backup.stdout)
+        assert backup_payload['ok'] is False
+        assert backup_payload['backup_status'] == 'broken'
+        assert backup_payload['file'] == db_path
+""" + FOOTER,
+
     "webui_key_boundary_status": HEADER + """
 def test():
     import tempfile
