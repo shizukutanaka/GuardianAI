@@ -2723,10 +2723,14 @@ def test():
                 conn.close()
                 shutil.copyfile(live_path, pre_rotation)
 
-                store = (Path(keydir) / '.shield_keys' /
-                         'audit_chain_highwater.db')
+                key_dir = Path(keydir) / '.shield_keys'
+                store = key_dir / 'audit_chain_highwater.db'
                 resolved_live = str(Path(live_path).resolve())
-                store.unlink()
+                for artifact in (store,
+                                 key_dir / 'audit_chain_highwater.key',
+                                 key_dir / 'audit_chain_highwater_v2'):
+                    if artifact.exists():
+                        artifact.unlink()
                 hw = sqlite3.connect(str(store))
                 hw.execute(
                     'CREATE TABLE chain_highwater ('
@@ -2769,6 +2773,98 @@ def test():
                 assert rolled_back['rollback_detected'] is True, rolled_back
                 assert rolled_back['highwater_tip_id'] == 3, rolled_back
                 assert 'high-water mark' in rolled_back['reason'], rolled_back
+                conn.close()
+    finally:
+        for k in names:
+            os.environ.pop(k, None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
+    "chain_highwater_v1_downgrade_rejected": HEADER + """
+def test():
+    import base64, shutil, sqlite3, tempfile
+    from pathlib import Path
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _legacy_chain_highwater_hmac)
+
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+
+            def use_shared_key(fill):
+                os.environ['GUARDIANAI_KEY'] = base64.b64encode(
+                    fill * 32).decode()
+
+            with tempfile.TemporaryDirectory() as td:
+                live_path = os.path.join(td, 'downgrade-highwater.db')
+                pre_rotation = os.path.join(td, 'pre-rotation-copy.db')
+
+                use_shared_key(b'A')
+                conn = init_database(live_path)
+                audit_log(conn, 'general', 'pre-rotation-1', 'result-1')
+                audit_log(conn, 'general', 'pre-rotation-2', 'result-2')
+                state = conn.execute(
+                    'SELECT row_count, head FROM chain_state WHERE id=1'
+                ).fetchone()
+                conn.close()
+                shutil.copyfile(live_path, pre_rotation)
+
+                use_shared_key(b'B')
+                conn = init_database(live_path)
+                audit_log(conn, 'general', 'post-rotation', 'result-3')
+                conn.close()
+
+                shutil.copyfile(pre_rotation, live_path)
+                use_shared_key(b'A')
+                conn = init_database(live_path)
+                plain = verify_audit_chain(conn)
+                assert plain['ok'] is False, plain
+                assert plain['rollback_detected'] is True, plain
+                assert plain['highwater_tip_id'] == 3, plain
+
+                key_dir = Path(keydir) / '.shield_keys'
+                store = key_dir / 'audit_chain_highwater.db'
+                resolved_live = str(Path(live_path).resolve())
+                forged_mac = _legacy_chain_highwater_hmac(
+                    resolved_live, 2, state[0], state[1])
+                hw = sqlite3.connect(str(store))
+                hw.execute(
+                    'UPDATE chain_highwater SET tip_id=?, row_count=?, '
+                    'head=?, row_hmac=?, mac_version=1 WHERE db_path=?',
+                    (2, state[0], state[1], forged_mac, resolved_live))
+                assert hw.total_changes == 1
+                hw.commit()
+                hw.close()
+
+                downgraded = verify_audit_chain(conn)
+                assert downgraded['ok'] is False, downgraded
+                assert downgraded['highwater_anchor'] is True, downgraded
+                assert downgraded['key_mismatch_possible'] is True, downgraded
+                assert 'high-water signature invalid' in (
+                    downgraded['reason']), downgraded
+
+                store.unlink()
+                hw = sqlite3.connect(str(store))
+                hw.execute(
+                    'CREATE TABLE chain_highwater ('
+                    'db_path TEXT PRIMARY KEY, tip_id INTEGER NOT NULL, '
+                    'row_count INTEGER NOT NULL, head TEXT NOT NULL, '
+                    'row_hmac TEXT NOT NULL)')
+                hw.execute(
+                    'INSERT INTO chain_highwater VALUES (?, ?, ?, ?, ?)',
+                    (resolved_live, 2, state[0], state[1], forged_mac))
+                hw.commit()
+                hw.close()
+                replaced = verify_audit_chain(conn)
+                assert replaced['ok'] is False, replaced
+                assert replaced['key_mismatch_possible'] is True, replaced
+                assert 'high-water signature invalid' in (
+                    replaced['reason']), replaced
                 conn.close()
     finally:
         for k in names:
