@@ -90,7 +90,7 @@ def _connection_revision(conn):
     return (conn, data_version, conn.total_changes)
 
 
-def _highwater_scope():
+def _highwater_scope(db_path=None):
     """Fingerprint of the high-water inputs verify_audit_chain reads
     OUTSIDE the main database: the separate high-water store, its
     independent signing key, and the v2-activation evidence files. None
@@ -100,7 +100,8 @@ def _highwater_scope():
     verification result produced before it."""
     from guardian_ai.db import (_chain_highwater_store,
                                 _chain_highwater_key_file,
-                                _chain_highwater_v2_marker)
+                                _chain_highwater_v2_marker,
+                                _chain_highwater_presence_marker)
     store = _chain_highwater_store()
     exists = store.exists()
     content = None
@@ -117,7 +118,9 @@ def _highwater_scope():
         key_fp = None
     return (exists, content, key_fp,
             _chain_highwater_key_file().exists(),
-            _chain_highwater_v2_marker().exists())
+            _chain_highwater_v2_marker().exists(),
+            (_chain_highwater_presence_marker(db_path).exists()
+             if db_path else None))
 
 
 def _cached_chain_verification(conn, audit_key: bytes) -> dict:
@@ -126,15 +129,16 @@ def _cached_chain_verification(conn, audit_key: bytes) -> dict:
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
         "WHERE id = 1").fetchone()
+    db_path = _main_database_path(conn)
     scope = (_audit_key_fingerprint(audit_key),
-             _main_database_path(conn), state, _connection_revision(conn),
-             _highwater_scope())
+             db_path, state, _connection_revision(conn),
+             _highwater_scope(db_path))
     cached = _chain_verify_cache
     if cached.get("scope") == scope:
         return cached["result"]
     result = verify_audit_chain(conn)
     if (_connection_revision(conn) == scope[3]
-            and _highwater_scope() == scope[4]):
+            and _highwater_scope(db_path) == scope[4]):
         _chain_verify_cache = {"scope": scope, "result": result}
     return result
 

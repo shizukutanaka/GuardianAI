@@ -609,6 +609,31 @@ def _chain_highwater_v2_marker() -> Path:
     return data_dir() / ".shield_keys" / "audit_chain_highwater_v2"
 
 
+def _chain_highwater_presence_marker(db_path: str) -> Path:
+    digest = hashlib.sha256(
+        str(Path(db_path).resolve()).encode("utf-8")).hexdigest()
+    return (data_dir() / ".shield_keys" /
+            f"audit_chain_highwater_anchored_{digest}")
+
+
+def _record_chain_highwater_presence(db_path: str) -> None:
+    try:
+        path = _chain_highwater_presence_marker(db_path)
+        if path.exists():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(path.parent, 0o700)
+            except OSError:
+                pass
+        path.write_text("1\n", encoding="ascii")
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def _chain_highwater_schema_versioned(hw: sqlite3.Connection) -> bool:
     cols = {r[1] for r in hw.execute("PRAGMA table_info(chain_highwater)")}
     return "mac_version" in cols
@@ -895,6 +920,9 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
     hw = None
     try:
         store = _chain_highwater_store()
+        presence_marker = _chain_highwater_presence_marker(db_path)
+        if not store.exists() and presence_marker.exists():
+            return False
         store.parent.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             try:
@@ -907,6 +935,8 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
         allow_legacy_v1 = not _chain_highwater_v2_active(schema_versioned)
         _ensure_chain_highwater_schema(hw)
         existing = _read_chain_highwater_row(hw, db_path)
+        if not existing and presence_marker.exists():
+            return False
         write_v2 = True
         if existing:
             old_tip, old_count, old_head, old_mac, old_version = existing
@@ -922,6 +952,7 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                     old_version, db_path, old_tip, old_count, old_head,
                     old_mac, allow_legacy_v1=allow_legacy_v1):
                 return False
+            _record_chain_highwater_presence(db_path)
             write_v2 = False
             if tip_id > old_tip:
                 anchor = conn.execute(
@@ -952,6 +983,7 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
         hw.commit()
         if cursor.rowcount:
             _record_chain_highwater_v2_activation()
+            _record_chain_highwater_presence(db_path)
         if os.name != "nt":
             os.chmod(store, 0o600)
         return True
@@ -969,7 +1001,13 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
         result["highwater_anchor"] = None
         return result
     store = _chain_highwater_store()
+    anchored = _chain_highwater_presence_marker(db_path).exists()
     if not store.exists():
+        if anchored:
+            result.update(
+                ok=False, highwater_missing=True,
+                reason="audit high-water store is missing after an anchor "
+                       "was recorded - rollback evidence was removed")
         return result
     hw = None
     allow_legacy_v1 = False
@@ -988,6 +1026,11 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
         if hw is not None:
             hw.close()
     if not row:
+        if anchored:
+            result.update(
+                ok=False, highwater_missing=True,
+                reason="audit high-water record is missing after an anchor "
+                       "was recorded - rollback evidence was removed")
         return result
     tip_id, row_count, hw_head, mac, mac_version = row
     valid_shape = (isinstance(tip_id, int) and not isinstance(tip_id, bool)
@@ -1232,20 +1275,24 @@ def _verify_audit_chain_impl(conn: sqlite3.Connection) -> dict:
                 {"ok": False, "broken_at": None,
                  "reason": "tail rows deleted or head replaced"})
     highwater = _verify_chain_highwater(conn, rows)
-    if not highwater.get("ok"):
-        failure = {"ok": False, "broken_at": None}
-        failure.update({k: v for k, v in highwater.items() if k != "ok"})
-        return _with_key_reinitialization_notice(failure)
     highwater_info = {k: v for k, v in highwater.items() if k != "ok"}
     id_gap = _audit_id_gap(conn, rows)
     if id_gap:
+        reason = (f"{id_gap['count']} audit row(s) missing from "
+                  "the id sequence - rows were deleted or the "
+                  "database was rolled back")
+        if not highwater.get("ok") and highwater.get("reason"):
+            reason += ("; high-water check also failed: "
+                       + highwater["reason"])
         return _with_key_reinitialization_notice(
             {"ok": False, "broken_at": id_gap["first"],
              "missing_audit_rows": id_gap["count"],
              **highwater_info,
-             "reason": f"{id_gap['count']} audit row(s) missing from "
-                       "the id sequence - rows were deleted or the "
-                       "database was rolled back"})
+             "reason": reason})
+    if not highwater.get("ok"):
+        failure = {"ok": False, "broken_at": None}
+        failure.update(highwater_info)
+        return _with_key_reinitialization_notice(failure)
     # The append-only layer is enforcement, not content - verify it is
     # actually present (an attacker could DROP the triggers while the
     # chain stays intact, so reporting its presence is honest).
