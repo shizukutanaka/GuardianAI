@@ -497,6 +497,61 @@ def test():
         conn.close()
 """ + FOOTER,
 
+    "export_snapshot_race": HEADER + """
+def test():
+    import json, os, tempfile, threading
+    from guardian_ai.db import (init_database, audit_log, export_audit,
+                                _chain_hash)
+    from guardian_ai.encryption import Encryption
+    with tempfile.TemporaryDirectory() as td:
+        db = os.path.join(td, 't.db')
+        conn = init_database(db)
+        audit_log(conn, 'general', 'snapshot base', 'result')
+        wconn = init_database(db)
+        race = {'started': False, 'committed': False,
+                'error': None, 'thread': None}
+
+        def writer():
+            try:
+                audit_log(wconn, 'general', 'racing write', 'result')
+                race['committed'] = True
+            except Exception as e:
+                race['error'] = repr(e)
+
+        def trace(sql):
+            if (not race['started']
+                    and sql.startswith('SELECT COUNT(*) FROM audit_logs')):
+                race['started'] = True
+                thread = threading.Thread(target=writer)
+                race['thread'] = thread
+                thread.start()
+                thread.join(0.3)
+
+        conn.set_trace_callback(trace)
+        try:
+            path = export_audit(conn, out_dir=td)
+        finally:
+            conn.set_trace_callback(None)
+        if race['thread'] is not None:
+            race['thread'].join(5)
+        assert race['started'] is True
+        assert race['error'] is None
+        assert race['committed'] is True
+
+        raw = open(path, encoding='utf-8').read()
+        payload = json.loads(Encryption().decrypt(raw))
+        state = payload['chain_state']
+        entries = payload['entries']
+        assert len(entries) == state['row_count']
+        prev = ''
+        for entry in sorted(entries, key=lambda x: x['id']):
+            prev = _chain_hash(prev, entry['agent'], entry['request'],
+                               entry['result'], entry['timestamp'])
+        assert prev == state['head']
+        conn.close()
+        wconn.close()
+""" + FOOTER,
+
     "backup_collision": HEADER + """
 def test():
     import os, sqlite3, tempfile
