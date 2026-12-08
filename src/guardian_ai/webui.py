@@ -14,6 +14,7 @@ UX contract (first principles):
   - Honest by design: LLM output is labelled "unverified"; integrity
     status is computed, never decorative.
 """
+import hashlib
 import json
 import os
 import queue
@@ -70,6 +71,28 @@ def _release(conn) -> None:
 # forged-task check cached on row count - recomputing every signature
 # each 10s poll is O(#signed rows) and wasteful when nothing changed.
 _forged_cache = {"count": -1, "forged": 0}
+
+# Full-chain failure is monotonic for legitimate writes: appending cannot
+# repair an earlier row, and the request gate already requires explicit
+# acknowledgement before writing to a broken chain. Verify once per audit
+# key fingerprint, not every poll; a key change re-verifies because it can
+# either cause or repair a key-boundary failure.
+_chain_verify_cache = {"fingerprint": None, "result": None}
+
+
+def _audit_key_fingerprint(key: bytes) -> str:
+    return hashlib.sha256(b"guardianai-audit-key\0" + key).hexdigest()
+
+
+def _cached_chain_verification(conn, audit_key: bytes) -> dict:
+    global _chain_verify_cache
+    fingerprint = _audit_key_fingerprint(audit_key)
+    if _chain_verify_cache.get("fingerprint") != fingerprint:
+        _chain_verify_cache = {
+            "fingerprint": fingerprint,
+            "result": verify_audit_chain(conn),
+        }
+    return _chain_verify_cache["result"]
 
 
 def _log_error(msg: str) -> None:
@@ -658,11 +681,18 @@ refreshOnce();setInterval(refreshOnce,10000);
 
 
 def _status_payload(conn, executor):
-    """Ambient health for the polling badge. The full chain walk is O(n)
-    in entries, so running it every 10s poll gets expensive as the chain
-    grows - the badge only needs a cheap tip check (last row's chain_hash
-    must equal the signed chain_state head + count). /api/verify still
-    does the full re-verification on demand."""
+    """Ambient health for the polling badge. Every poll uses the cheap
+    authenticated tip check; the O(n) full chain walk runs once per audit
+    key fingerprint. That rare re-check matters at a key boundary: after
+    reinitialization, a later acknowledged append can make the new tip
+    self-consistent even though the old entries remain unverifiable."""
+    try:
+        from guardian_ai.kms import get_key
+        audit_key = get_key("audit_chain")
+        kms_ok = bool(audit_key)
+    except Exception:
+        audit_key = None
+        kms_ok = False
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
         "WHERE id = 1").fetchone()
@@ -671,7 +701,11 @@ def _status_payload(conn, executor):
         "(SELECT chain_hash FROM audit_logs ORDER BY id DESC LIMIT 1)"
     ).fetchone()
     count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
-    tip_ok = (bool(state) and count == state[0]
+    state_sig_ok = False
+    if state:
+        from guardian_ai.db import _state_hmac
+        state_sig_ok = state[2] == _state_hmac(state[0], state[1])
+    tip_ok = (state_sig_ok and count == state[0]
               and (last[1] or "") == (state[1] or ""))
     # the badge must also surface work-record forgery - an intact audit
     # chain does not prove tasks/task_queue were not fabricated, and
@@ -688,19 +722,17 @@ def _status_payload(conn, executor):
                          "forged": _forged_work_records(conn),
                          "rows": _forged_rows(conn)}
     forged = _forged_cache["forged"]
-    chain = {"ok": tip_ok and forged == 0, "entries": count,
+    full = (_cached_chain_verification(conn, audit_key) if audit_key
+            else {"ok": False, "reason": "audit key unavailable"})
+    full_ok = bool(full.get("ok"))
+    chain = {"ok": tip_ok and forged == 0 and full_ok,
+             "entries": count,
              "forged_tasks": forged,
              "tip": ("chain_state head matches last row" if tip_ok
                      else "tip/state mismatch - run verify") +
+                  ("" if full_ok else "; full verification failed") +
                   (f"; {forged} forged work-record row(s)"
                    if forged else "")}
-    # surface KMS key health too - if the key is lost, chain verification
-    # fails cryptically instead of a clear 'key missing' signal.
-    try:
-        from guardian_ai.kms import get_key
-        kms_ok = bool(get_key("audit_chain"))
-    except Exception:
-        kms_ok = False
     ollama = executor.llm
     # license state belongs in the ambient health - a commercial product
     # shows its own entitlement, not just on a forgotten CLI command.

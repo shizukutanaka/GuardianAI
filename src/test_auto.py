@@ -1556,6 +1556,57 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "webui_key_boundary_status": HEADER + """
+def test():
+    import tempfile
+    from pathlib import Path
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai.db import (init_database, audit_log,
+                                        verify_audit_chain)
+            import guardian_ai.webui as webui
+
+            class Executor:
+                llm = None
+
+            conn = init_database()
+            audit_log(conn, 'general', 'before reinit one', 'result one')
+            audit_log(conn, 'general', 'before reinit two', 'result two')
+            healthy = webui._status_payload(conn, Executor())
+            assert healthy['chain']['ok'] is True, healthy['chain']
+            conn.close()
+
+            key_path = Path(td) / '.shield_keys' / 'audit_chain.key'
+            key_path.write_bytes(b'corrupt key material')
+            conn = init_database()
+            v = verify_audit_chain(conn)
+            assert v['ok'] is False and v['broken_at'] == 1
+            assert v['key_reinitialized'] is True
+            broken = webui._status_payload(conn, Executor())
+            assert broken['chain']['ok'] is False, broken['chain']
+            assert 'full verification failed' in broken['chain']['tip']
+
+            # The request gate permits this write only after an explicit
+            # operator acknowledgement. Even then, the green ambient badge
+            # must not come back: the pre-rekey rows remain unverifiable.
+            audit_log(conn, 'general', 'acknowledged post-rekey write', 'result')
+            assert verify_audit_chain(conn)['ok'] is False
+            still_broken = webui._status_payload(conn, Executor())
+            assert still_broken['audit_entries'] == 3
+            assert still_broken['chain']['ok'] is False, still_broken['chain']
+            assert 'full verification failed' in still_broken['chain']['tip']
+            conn.close()
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
