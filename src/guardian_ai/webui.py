@@ -71,15 +71,23 @@ def _release(conn) -> None:
 # Full-chain failure is monotonic for legitimate writes: appending cannot
 # repair an earlier row, and the request gate already requires explicit
 # acknowledgement before writing to a broken chain. The O(n) walk is
-# therefore cached, but only for the exact authenticated chain boundary it
-# verified. Key rotation, a different database, an append, or a
-# chain_state rewrite must never inherit a result produced for a
-# different verification scope.
+# therefore cached, but only for the exact database revision it verified.
+# The signed chain boundary alone is not enough: an in-place row rewrite
+# leaves row_count/head unchanged, so it must never inherit a result
+# produced before that rewrite. PRAGMA data_version changes for commits
+# from other connections; total_changes covers writes made through this
+# connection itself. The connection object is part of the scope because
+# data_version is a per-connection clock, not a database-global revision.
 _chain_verify_cache = {"scope": None, "result": None}
 
 
 def _audit_key_fingerprint(key: bytes) -> str:
     return hashlib.sha256(b"guardianai-audit-key\0" + key).hexdigest()
+
+
+def _connection_revision(conn):
+    data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+    return (conn, data_version, conn.total_changes)
 
 
 def _cached_chain_verification(conn, audit_key: bytes) -> dict:
@@ -89,13 +97,14 @@ def _cached_chain_verification(conn, audit_key: bytes) -> dict:
         "SELECT row_count, head, state_hmac FROM chain_state "
         "WHERE id = 1").fetchone()
     scope = (_audit_key_fingerprint(audit_key),
-             _main_database_path(conn), state)
-    if _chain_verify_cache.get("scope") != scope:
-        _chain_verify_cache = {
-            "scope": scope,
-            "result": verify_audit_chain(conn),
-        }
-    return _chain_verify_cache["result"]
+             _main_database_path(conn), state, _connection_revision(conn))
+    cached = _chain_verify_cache
+    if cached.get("scope") == scope:
+        return cached["result"]
+    result = verify_audit_chain(conn)
+    if _connection_revision(conn) == scope[3]:
+        _chain_verify_cache = {"scope": scope, "result": result}
+    return result
 
 
 def _log_error(msg: str) -> None:

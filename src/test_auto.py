@@ -2280,6 +2280,70 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "webui_audit_rewrite_recheck": HEADER + """
+def test():
+    import sqlite3, tempfile
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai.db import (init_database, audit_log,
+                                        verify_audit_chain)
+            import guardian_ai.webui as webui
+
+            class Executor:
+                llm = None
+
+            # Same-connection rewrite: row_count/head are unchanged, so a
+            # cache keyed only by that signed boundary would keep reporting
+            # the pre-rewrite verification as green.
+            conn = init_database()
+            rid = audit_log(conn, 'general', 'original request',
+                            'original result')
+            first = webui._status_payload(conn, Executor())
+            assert first['chain']['ok'] is True, first['chain']
+            conn.execute('DROP TRIGGER IF EXISTS audit_no_update')
+            conn.execute("UPDATE audit_logs SET result='tampered result' "
+                         'WHERE id=?', (rid,))
+            conn.commit()
+            direct = verify_audit_chain(conn)
+            assert direct['ok'] is False and direct['broken_at'] == rid, direct
+            second = webui._status_payload(conn, Executor())
+            assert second['chain']['ok'] is False, second['chain']
+            assert 'full verification failed' in second['chain']['tip']
+            conn.close()
+
+            # External-connection rewrite: PRAGMA data_version must make
+            # the cached positive result expire even though this
+            # connection did not perform the rewrite itself.
+            webui._chain_verify_cache = {'scope': None, 'result': None}
+            path = os.path.join(td, 'external.db')
+            conn = init_database(path)
+            rid = audit_log(conn, 'general', 'external original',
+                            'original result')
+            first = webui._status_payload(conn, Executor())
+            assert first['chain']['ok'] is True, first['chain']
+            attacker = sqlite3.connect(path)
+            attacker.execute('DROP TRIGGER IF EXISTS audit_no_update')
+            attacker.execute("UPDATE audit_logs SET result='external tamper' "
+                             'WHERE id=?', (rid,))
+            attacker.commit()
+            attacker.close()
+            direct = verify_audit_chain(conn)
+            assert direct['ok'] is False and direct['broken_at'] == rid, direct
+            second = webui._status_payload(conn, Executor())
+            assert second['chain']['ok'] is False, second['chain']
+            assert 'full verification failed' in second['chain']['tip']
+            conn.close()
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "webui_forged_rewrite_recheck": HEADER + """
 def test():
     import json, tempfile, threading, urllib.request
