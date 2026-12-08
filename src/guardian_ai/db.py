@@ -132,95 +132,101 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     legacy_migration = (not chain_state_exists
                         and not _chain_migration_marker(db_path).exists()
                         and _is_pre_chain_state_db(conn))
-    # append-only triggers are dropped at init start so migrations can
-    # still write (re-signed below); they are re-created at init end.
-    conn.execute("DROP TRIGGER IF EXISTS audit_no_update")
-    conn.execute("DROP TRIGGER IF EXISTS audit_no_delete")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS chain_state (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            row_count INTEGER NOT NULL,
-            head TEXT NOT NULL,
-            state_hmac TEXT NOT NULL
-        )
-    """)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # append-only triggers are dropped at init start so migrations can
+        # still write (re-signed below); they are re-created at init end.
+        conn.execute("DROP TRIGGER IF EXISTS audit_no_update")
+        conn.execute("DROP TRIGGER IF EXISTS audit_no_delete")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chain_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                row_count INTEGER NOT NULL,
+                head TEXT NOT NULL,
+                state_hmac TEXT NOT NULL
+            )
+        """)
 
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            agent TEXT NOT NULL,
-            priority TEXT DEFAULT 'medium',
-            description TEXT,
-            audit_entry_id INTEGER,
-            row_hmac TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL,
+                priority TEXT DEFAULT 'medium',
+                description TEXT,
+                audit_entry_id INTEGER,
+                row_hmac TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS task_queue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id INTEGER NOT NULL,
-            agent TEXT NOT NULL,
-            status TEXT DEFAULT 'pending',
-            priority TEXT DEFAULT 'medium',
-            row_hmac TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (task_id) REFERENCES tasks (id)
-        )
-    """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS task_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                agent TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                priority TEXT DEFAULT 'medium',
+                row_hmac TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (task_id) REFERENCES tasks (id)
+            )
+        """)
 
-    c.executemany(
-        "INSERT OR IGNORE INTO agents (name, model) VALUES (?, ?)", AGENTS)
+        c.executemany(
+            "INSERT OR IGNORE INTO agents (name, model) VALUES (?, ?)", AGENTS)
 
+        if legacy_migration:
+            _resign_legacy_chain(conn, commit=False)
+            _backfill_chain(conn, commit=False)
+            _bootstrap_chain_state(conn, commit=False)
+        # append-only layer: block UPDATE/DELETE on audit_logs. Stops naive
+        # edits and bugs (an attacker who owns the file can drop triggers,
+        # which is why the keyed chain below is the real integrity check).
+        for trig in ("audit_no_update", "audit_no_delete",
+                     "tasks_no_update", "tasks_no_delete",
+                     "queue_no_update", "queue_no_delete"):
+            conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS audit_no_update
+            BEFORE UPDATE ON audit_logs
+            BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS audit_no_delete
+            BEFORE DELETE ON audit_logs
+            BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END
+        """)
+        # task_queue/tasks are written by INSERT only (record_tasks never
+        # UPDATEs), so the same append-only rule protects them from a
+        # silent status rewrite - verified the task record is not decorable.
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS queue_no_update
+            BEFORE UPDATE ON task_queue
+            BEGIN SELECT RAISE(ABORT, 'task_queue is append-only'); END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS queue_no_delete
+            BEFORE DELETE ON task_queue
+            BEGIN SELECT RAISE(ABORT, 'task_queue is append-only'); END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS tasks_no_update
+            BEFORE UPDATE ON tasks
+            BEGIN SELECT RAISE(ABORT, 'tasks is append-only'); END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS tasks_no_delete
+            BEFORE DELETE ON tasks
+            BEGIN SELECT RAISE(ABORT, 'tasks is append-only'); END
+        """)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        conn.close()
+        raise
     if legacy_migration:
-        _resign_legacy_chain(conn)
-        _backfill_chain(conn)
-        _bootstrap_chain_state(conn)
         _record_chain_migration(db_path)
-    # append-only layer: block UPDATE/DELETE on audit_logs. Stops naive
-    # edits and bugs (an attacker who owns the file can drop triggers,
-    # which is why the keyed chain below is the real integrity check).
-    for trig in ("audit_no_update", "audit_no_delete",
-                 "tasks_no_update", "tasks_no_delete",
-                 "queue_no_update", "queue_no_delete"):
-        conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-    conn.execute("""
-        CREATE TRIGGER IF NOT EXISTS audit_no_update
-        BEFORE UPDATE ON audit_logs
-        BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END
-    """)
-    conn.execute("""
-        CREATE TRIGGER IF NOT EXISTS audit_no_delete
-        BEFORE DELETE ON audit_logs
-        BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END
-    """)
-    # task_queue/tasks are written by INSERT only (record_tasks never
-    # UPDATEs), so the same append-only rule protects them from a
-    # silent status rewrite - verified the task record is not decorable.
-    conn.execute("""
-        CREATE TRIGGER IF NOT EXISTS queue_no_update
-        BEFORE UPDATE ON task_queue
-        BEGIN SELECT RAISE(ABORT, 'task_queue is append-only'); END
-    """)
-    conn.execute("""
-        CREATE TRIGGER IF NOT EXISTS queue_no_delete
-        BEFORE DELETE ON task_queue
-        BEGIN SELECT RAISE(ABORT, 'task_queue is append-only'); END
-    """)
-    conn.execute("""
-        CREATE TRIGGER IF NOT EXISTS tasks_no_update
-        BEFORE UPDATE ON tasks
-        BEGIN SELECT RAISE(ABORT, 'tasks is append-only'); END
-    """)
-    conn.execute("""
-        CREATE TRIGGER IF NOT EXISTS tasks_no_delete
-        BEFORE DELETE ON tasks
-        BEGIN SELECT RAISE(ABORT, 'tasks is append-only'); END
-    """)
-    conn.commit()
 
-    conn.commit()
     if os.name != "nt":
         try:
             if os.path.exists(db_path):
@@ -297,7 +303,8 @@ def _legacy_chain_hash(prev: str, agent: str, request: str, result: str,
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def _resign_legacy_chain(conn: sqlite3.Connection) -> None:
+def _resign_legacy_chain(conn: sqlite3.Connection,
+                         commit: bool = True) -> None:
     """If every stored chain_hash still matches the *legacy* bare-sha256
     chain, the row data is intact but forgeable - re-sign the whole chain
     with the keyed HMAC. A chain matching neither algo is left alone
@@ -321,7 +328,8 @@ def _resign_legacy_chain(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE audit_logs SET chain_hash = ? WHERE id = ?",
                      (h, rid))
         prev = h
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def _migrate_chain_hash(conn: sqlite3.Connection) -> None:
@@ -349,7 +357,8 @@ def _migrate_chain_hash(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
-def _backfill_chain(conn: sqlite3.Connection) -> None:
+def _backfill_chain(conn: sqlite3.Connection,
+                    commit: bool = True) -> None:
     """Hash existing rows (id order). Pre-chain rows become the trusted
     baseline - only NEW tampering can be detected, which is honest."""
     rows = conn.execute(
@@ -366,7 +375,7 @@ def _backfill_chain(conn: sqlite3.Connection) -> None:
                      (h, rid))
         prev = h
         dirty = True
-    if dirty:
+    if dirty and commit:
         conn.commit()
 
 
@@ -409,7 +418,8 @@ def _update_chain_state(conn: sqlite3.Connection,
         conn.commit()
 
 
-def _bootstrap_chain_state(conn: sqlite3.Connection) -> None:
+def _bootstrap_chain_state(conn: sqlite3.Connection,
+                           commit: bool = True) -> None:
     """Create chain_state once for a fresh/pre-HMAC database. Unlike the
     old init-time resync this never repairs or overwrites an existing
     anchor: a mismatched or missing anchor is evidence for verify, not
@@ -417,7 +427,7 @@ def _bootstrap_chain_state(conn: sqlite3.Connection) -> None:
     exists = conn.execute(
         "SELECT 1 FROM chain_state WHERE id = 1").fetchone()
     if not exists:
-        _update_chain_state(conn)
+        _update_chain_state(conn, commit=commit)
 
 
 _chain_lock = threading.Lock()

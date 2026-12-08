@@ -324,6 +324,104 @@ def test():
         conn.close()
 """ + FOOTER,  # nosec B608 - template has literal SQL for trigger tests, no interpolation
 
+    "chain_migration_crash_atomic": HEADER + """
+def test():
+    import base64, hashlib, os, sqlite3, subprocess, sys, tempfile, time
+    from guardian_ai.db import init_database, audit_log, verify_audit_chain
+
+    key = base64.b64encode(b'M' * 32).decode()
+    saved_key = os.environ.get('GUARDIANAI_KEY_AUDIT_CHAIN')
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    child = '''
+import os, sys, time
+sys.path.insert(0, os.environ["SRC"])
+import guardian_ai.db as db
+orig = db._bootstrap_chain_state
+def pause(conn, **kwargs):
+    f = open(os.environ["READY"], "w", encoding="utf-8")
+    f.write("ready")
+    f.close()
+    time.sleep(30)
+    return orig(conn, **kwargs)
+db._bootstrap_chain_state = pause
+conn = db.init_database(sys.argv[1])
+conn.close()
+'''
+    def legacy_hash(prev, agent, req, res, ts):
+        body = f'{prev}|{agent}|{req}|{res}|{ts}'
+        return hashlib.sha256(body.encode('utf-8')).hexdigest()
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            path = os.path.join(td, 'legacy.db')
+            conn = sqlite3.connect(path)
+            conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, model TEXT NOT NULL, complexity TEXT DEFAULT 'medium', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+            conn.execute('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, request TEXT NOT NULL, result TEXT NOT NULL, timestamp TEXT DEFAULT CURRENT_TIMESTAMP, latency_ms INTEGER, chain_hash TEXT, FOREIGN KEY (agent) REFERENCES agents (name))')
+            conn.execute("INSERT INTO agents (name, model) VALUES ('general', 'llama3:8b')")
+            prev = ''
+            hashes = []
+            for i in range(3):
+                ts = f'2026-01-01 00:00:0{i}'
+                h = legacy_hash(prev, 'general', f'req{i}', f'res{i}', ts)
+                conn.execute('INSERT INTO audit_logs (agent, request, result, timestamp, chain_hash) VALUES (?, ?, ?, ?, ?)',
+                             ('general', f'req{i}', f'res{i}', ts, h))
+                hashes.append(h)
+                prev = h
+            conn.commit()
+            conn.close()
+
+            ready = os.path.join(td, 'ready')
+            src = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            env = os.environ.copy()
+            env['SRC'] = src
+            env['READY'] = ready
+            env['PYTHONPATH'] = src
+            proc = subprocess.Popen(
+                [sys.executable, '-c', child, path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+            for _ in range(1000):
+                if os.path.exists(ready) or proc.poll() is not None:
+                    break
+                time.sleep(0.005)
+            if proc.poll() is None:
+                proc.kill()
+            _, err = proc.communicate(timeout=10)
+            assert os.path.exists(ready), err.decode('utf-8', 'replace')
+
+            raw = sqlite3.connect(path)
+            try:
+                tables = {r[0] for r in raw.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                stored = [r[0] for r in raw.execute(
+                    'SELECT chain_hash FROM audit_logs ORDER BY id')]
+            finally:
+                raw.close()
+            assert 'chain_state' not in tables
+            assert stored == hashes
+
+            conn = init_database(path)
+            try:
+                result = verify_audit_chain(conn)
+                assert result['ok'] is True and result['entries'] == 3, result
+                audit_log(conn, 'general', 'post-crash append', 'result')
+                result = verify_audit_chain(conn)
+                assert result['ok'] is True and result['entries'] == 4, result
+            finally:
+                conn.close()
+    finally:
+        if saved_key is None:
+            os.environ.pop('GUARDIANAI_KEY_AUDIT_CHAIN', None)
+        else:
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = saved_key
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "chain_concurrent_append": HEADER + """
 def test():
     import base64, os, sqlite3, subprocess, sys, tempfile, time
