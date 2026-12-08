@@ -723,6 +723,35 @@ def _with_key_reinitialization_notice(result: dict) -> dict:
     return result
 
 
+def _audit_id_gap(conn: sqlite3.Connection, rows: list):
+    sequence = 0
+    try:
+        row = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='audit_logs'"
+        ).fetchone()
+        if row and isinstance(row[0], int) and not isinstance(row[0], bool):
+            sequence = max(0, row[0])
+    except sqlite3.Error:
+        pass
+    max_id = rows[-1][0] if rows else 0
+    span = max(max_id, sequence)
+    missing_count = span - len(rows)
+    if missing_count <= 0:
+        return None
+    expected = 1
+    first_missing = None
+    for row in rows:
+        rid = row[0]
+        if rid > expected:
+            first_missing = expected
+            break
+        if rid == expected:
+            expected += 1
+    if first_missing is None:
+        first_missing = max_id + 1 if rows else 1
+    return {"count": missing_count, "first": first_missing}
+
+
 def verify_audit_chain(conn: sqlite3.Connection) -> dict:
     """Recompute the whole chain + the authenticated head. Returns
     {'ok': bool, 'broken_at': id|None}. The chain_state check catches
@@ -792,6 +821,15 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
         failure.update({k: v for k, v in highwater.items() if k != "ok"})
         return _with_key_reinitialization_notice(failure)
     highwater_info = {k: v for k, v in highwater.items() if k != "ok"}
+    id_gap = _audit_id_gap(conn, rows)
+    if id_gap:
+        return _with_key_reinitialization_notice(
+            {"ok": False, "broken_at": id_gap["first"],
+             "missing_audit_rows": id_gap["count"],
+             **highwater_info,
+             "reason": f"{id_gap['count']} audit row(s) missing from "
+                       "the id sequence - rows were deleted or the "
+                       "database was rolled back"})
     # The append-only layer is enforcement, not content - verify it is
     # actually present (an attacker could DROP the triggers while the
     # chain stays intact, so reporting its presence is honest).
