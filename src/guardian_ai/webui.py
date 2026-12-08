@@ -739,13 +739,16 @@ def _status_payload(conn, executor):
     both the audit key and the signed chain boundary are unchanged. An
     append changes that boundary, so newly written rows cannot be covered
     by a verification result produced before they existed."""
+    from guardian_ai.kms import KeyConfigurationError, get_key
+    key_error = None
     try:
-        from guardian_ai.kms import get_key
         audit_key = get_key("audit_chain")
         kms_ok = bool(audit_key)
-    except Exception:
+    except Exception as e:
         audit_key = None
         kms_ok = False
+        if isinstance(e, KeyConfigurationError):
+            key_error = str(e)
     state = conn.execute(
         "SELECT row_count, head, state_hmac FROM chain_state "
         "WHERE id = 1").fetchone()
@@ -757,7 +760,10 @@ def _status_payload(conn, executor):
     state_sig_ok = False
     if state:
         from guardian_ai.db import _state_hmac
-        state_sig_ok = state[2] == _state_hmac(state[0], state[1])
+        try:
+            state_sig_ok = state[2] == _state_hmac(state[0], state[1])
+        except KeyConfigurationError as e:
+            key_error = key_error or str(e)
     tip_ok = (state_sig_ok and count == state[0]
               and (last[1] or "") == (state[1] or ""))
     # the badge must also surface work-record forgery - an intact audit
@@ -768,9 +774,14 @@ def _status_payload(conn, executor):
     # reuse a verification result outside the exact rows it verified.
     # Recompute therefore; correctness matters more than the poll cost.
     from guardian_ai.db import _forged_work_records
-    forged = _forged_work_records(conn)
+    try:
+        forged = _forged_work_records(conn)
+    except KeyConfigurationError as e:
+        forged = None
+        key_error = key_error or str(e)
     full = (_cached_chain_verification(conn, audit_key) if audit_key
-            else {"ok": False, "reason": "audit key unavailable"})
+            else {"ok": False,
+                  "reason": key_error or "audit key unavailable"})
     full_ok = bool(full.get("ok"))
     chain = {"ok": tip_ok and forged == 0 and full_ok,
              "entries": count,
@@ -793,6 +804,7 @@ def _status_payload(conn, executor):
         license_info = {"valid": False, "reason": "check failed"}
     from guardian_ai import __version__
     return {"audit_entries": count, "kms_ok": kms_ok,
+            "kms_error": key_error,
             "version": __version__,
             "license": license_info,
             "quick_check": conn.execute("PRAGMA quick_check").fetchone()[0],

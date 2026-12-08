@@ -3113,6 +3113,104 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "key_reinitialization_fail_closed": HEADER + """
+def test():
+    import tempfile
+    from pathlib import Path
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY_AUDIT_CHAIN_HIGHWATER',
+             'SHIELDAI_KEY_AUDIT_CHAIN_HIGHWATER',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        from guardian_ai.db import init_database, audit_log, verify_audit_chain
+        for service in ('audit_chain', 'audit_chain_highwater'):
+            with tempfile.TemporaryDirectory() as td:
+                os.environ['GUARDIANAI_DATA_DIR'] = td
+                key_dir = Path(td) / '.shield_keys'
+                key_dir.mkdir()
+                (key_dir / f'{service}.key').write_bytes(b'short')
+                conn = init_database(os.path.join(td, f'{service}.db'))
+                audit_log(conn, 'general', 'post-rekey request', 'result')
+                v = verify_audit_chain(conn)
+                conn.close()
+                assert v['ok'] is False, (service, v)
+                assert v['key_reinitialized'] is True, (service, v)
+                assert service in v['reinitialized_keys'], (service, v)
+                assert 'continuity before the replacement cannot be verified' in v['reason'], (service, v)
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
+    "env_key_material_fail_closed": HEADER + """
+def test():
+    import tempfile
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY_AUDIT_CHAIN_HIGHWATER',
+             'SHIELDAI_KEY_AUDIT_CHAIN_HIGHWATER',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai import kms
+            from guardian_ai.db import init_database, audit_log, verify_audit_chain
+
+            db_path = os.path.join(td, 'env-key.db')
+            conn = init_database(db_path)
+            audit_log(conn, 'general', 'file-key request', 'result')
+            assert verify_audit_chain(conn)['ok'] is True
+            conn.close()
+
+            for env_name, service in (
+                    ('GUARDIANAI_KEY_AUDIT_CHAIN', 'audit_chain'),
+                    ('GUARDIANAI_KEY_AUDIT_CHAIN_HIGHWATER',
+                     'audit_chain_highwater')):
+                os.environ[env_name] = 'not-valid-key-material'
+                conn = init_database(db_path)
+                v = verify_audit_chain(conn)
+                conn.close()
+                assert v['ok'] is False, (env_name, v)
+                assert v['key_configuration_error'] is True, (env_name, v)
+                assert service in v['reason'], (env_name, v)
+                os.environ.pop(env_name, None)
+
+            hex_key = b'H' * 32
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = hex_key.hex()
+            assert kms.get_key('audit_chain') == hex_key
+            hex_db = os.path.join(td, 'hex-key.db')
+            conn = init_database(hex_db)
+            audit_log(conn, 'general', 'hex-key request', 'result')
+            v = verify_audit_chain(conn)
+            conn.close()
+            assert v['ok'] is True, v
+
+            import json, subprocess
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = 'not-valid-key-material'
+            src_dir = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            main_py = os.path.join(src_dir, 'main.py')
+            with tempfile.TemporaryDirectory() as fresh:
+                env = os.environ.copy()
+                env['GUARDIANAI_DATA_DIR'] = fresh
+                p = subprocess.run(
+                    [sys.executable, main_py, 'verify', '--json'],
+                    env=env, capture_output=True, text=True, timeout=30)
+                assert p.returncode == 0, p.stderr
+                payload = json.loads(p.stdout)
+                assert payload['ok'] is False, payload
+                assert payload['key_configuration_error'] is True, payload
+                assert 'audit_chain' in payload['reason'], payload
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "mcp_params": HEADER + """
 def test():
     import io, json
