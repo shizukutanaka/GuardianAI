@@ -647,25 +647,38 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
 
     from guardian_ai.encryption import Encryption
 
-    if limit is None:
-        rows = conn.execute(
-            "SELECT id, agent, request, result, timestamp, chain_hash "
-            "FROM audit_logs ORDER BY id DESC").fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT id, agent, request, result, timestamp, chain_hash "
-            "FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
-    truncated = len(rows) < total
-    state = conn.execute(
-        "SELECT row_count, head, state_hmac FROM chain_state "
-        "WHERE id = 1").fetchone()
-    # A complete audit snapshot includes the work record, not just the
-    # event log - tasks/task_queue show what was planned and its outcome.
-    tasks = conn.execute(
-        "SELECT t.id, t.agent, t.priority, t.description, "
-        "t.audit_entry_id, q.status FROM tasks t "
-        "LEFT JOIN task_queue q ON q.task_id = t.id").fetchall()
+    # Entries, chain_state, and the work record must come from one SQLite
+    # snapshot. Otherwise a concurrent audit append can land after the
+    # entries scan but before the signed head is read, producing an export
+    # whose entries can never reach that head. sqlite3 only auto-opens
+    # transactions for writes, so BEGIN explicitly; rollback simply ends
+    # this read-only snapshot.
+    snapshot = not conn.in_transaction
+    if snapshot:
+        conn.execute("BEGIN")
+    try:
+        if limit is None:
+            rows = conn.execute(
+                "SELECT id, agent, request, result, timestamp, chain_hash "
+                "FROM audit_logs ORDER BY id DESC").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, agent, request, result, timestamp, chain_hash "
+                "FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        truncated = len(rows) < total
+        state = conn.execute(
+            "SELECT row_count, head, state_hmac FROM chain_state "
+            "WHERE id = 1").fetchone()
+        # A complete audit snapshot includes the work record, not just the
+        # event log - tasks/task_queue show what was planned and its outcome.
+        tasks = conn.execute(
+            "SELECT t.id, t.agent, t.priority, t.description, "
+            "t.audit_entry_id, q.status FROM tasks t "
+            "LEFT JOIN task_queue q ON q.task_id = t.id").fetchall()
+    finally:
+        if snapshot:
+            conn.rollback()
     # Anchor: embedding the signed chain head lets a stored export prove
     # the DB state at export time - an attacker who later rolls back
     # audit rows + chain_state cannot alter this file (AES-GCM, key kept
