@@ -2280,6 +2280,76 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "webui_forged_rewrite_recheck": HEADER + """
+def test():
+    import json, tempfile, threading, urllib.request
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    srv = None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai.db import (init_database, audit_log,
+                                        record_tasks, verify_audit_chain)
+            import guardian_ai.webui as webui
+
+            class Executor:
+                llm = None
+
+            conn = init_database()
+            entry_id = audit_log(conn, 'general', 'original request',
+                                 'original result')
+            record_tasks(conn, 'general', 'simple',
+                         [{'type': 'step', 'description': 'legitimate step'}],
+                         audit_entry_id=entry_id)
+            first = webui._status_payload(conn, Executor())
+            assert first['chain']['ok'] is True, first['chain']
+            assert first['chain']['forged_tasks'] == 0, first['chain']
+
+            # A DB-file writer can bypass the append-only trigger and
+            # rewrite a work record in place. COUNT(*) does not change, so
+            # a count-keyed verification cache would reuse the clean result
+            # for a row that was never verified.
+            conn.execute('DROP TRIGGER IF EXISTS tasks_no_update')
+            conn.execute(
+                "UPDATE tasks SET description='forged replacement' WHERE id=1")
+            conn.commit()
+            direct = verify_audit_chain(conn)
+            assert direct['ok'] is False, direct
+            assert direct['forged_tasks'] == 1, direct
+
+            second = webui._status_payload(conn, Executor())
+            assert second['chain']['ok'] is False, second['chain']
+            assert second['chain']['forged_tasks'] == 1, second['chain']
+            assert 'forged work-record' in second['chain']['tip'], second['chain']
+
+            from http.server import ThreadingHTTPServer
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), webui._Handler)
+            srv.token = 'test-tok'
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            port = srv.server_address[1]
+            req = urllib.request.Request(
+                f'http://127.0.0.1:{port}/api/forged',
+                headers={'X-Token': 'test-tok'})
+            with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - localhost test server
+                rows = json.loads(resp.read())
+            assert any(r.get('table') == 'tasks'
+                       and r.get('description') == 'forged replacement'
+                       and r.get('reason') == 'invalid signature'
+                       for r in rows), rows
+            conn.close()
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "chain_delimiter_boundary_tamper": HEADER + """
 def test():
     import tempfile

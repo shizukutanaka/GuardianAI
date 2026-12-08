@@ -68,10 +68,6 @@ def _release(conn) -> None:
         conn.close()
 
 
-# forged-task check cached on row count - recomputing every signature
-# each 10s poll is O(#signed rows) and wasteful when nothing changed.
-_forged_cache = {"count": -1, "forged": 0}
-
 # Full-chain failure is monotonic for legitimate writes: appending cannot
 # repair an earlier row, and the request gate already requires explicit
 # acknowledgement before writing to a broken chain. The O(n) walk is
@@ -725,19 +721,13 @@ def _status_payload(conn, executor):
               and (last[1] or "") == (state[1] or ""))
     # the badge must also surface work-record forgery - an intact audit
     # chain does not prove tasks/task_queue were not fabricated, and
-    # 'tip ok' beside forged rows would mislead. The check is O(#signed
-    # rows), so cache it on row count - a new row re-verifies, no change
-    # reuses the result (signatures cannot change without a row change).
-    global _forged_cache
-    task_count = conn.execute(
-        "SELECT (SELECT COUNT(*) FROM tasks)+"
-        "(SELECT COUNT(*) FROM task_queue)").fetchone()[0]
-    if _forged_cache.get("count") != task_count:
-        from guardian_ai.db import _forged_work_records, _forged_rows
-        _forged_cache = {"count": task_count,
-                         "forged": _forged_work_records(conn),
-                         "rows": _forged_rows(conn)}
-    forged = _forged_cache["forged"]
+    # 'tip ok' beside forged rows would mislead. Unlike audit rows, work
+    # records have no authenticated aggregate head: a row can be rewritten
+    # in place without changing COUNT(*), so a count-keyed cache would
+    # reuse a verification result outside the exact rows it verified.
+    # Recompute therefore; correctness matters more than the poll cost.
+    from guardian_ai.db import _forged_work_records
+    forged = _forged_work_records(conn)
     full = (_cached_chain_verification(conn, audit_key) if audit_key
             else {"ok": False, "reason": "audit key unavailable"})
     full_ok = bool(full.get("ok"))
@@ -852,21 +842,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(
                 verify_audit_chain(conn), ensure_ascii=False))
         elif self.path == "/api/forged":
-            # reuse the forged cache - recomputing every signature on
-            # every poll duplicates the status check's O(#signed rows)
-            # cost; the rows are only stale until the next count change.
-            global _forged_cache
-            task_count = conn.execute(
-                "SELECT (SELECT COUNT(*) FROM tasks)+"
-                "(SELECT COUNT(*) FROM task_queue)").fetchone()[0]
-            if _forged_cache.get("count") != task_count:
-                from guardian_ai.db import _forged_work_records, \
-                    _forged_rows
-                _forged_cache = {"count": task_count,
-                                 "forged": _forged_work_records(conn),
-                                 "rows": _forged_rows(conn)}
+            # Which rows are forged must describe the rows present now.
+            # COUNT(*) is unchanged by an in-place rewrite, so the cached
+            # rows/count formerly used here could attribute an old clean
+            # verification to records it never checked.
+            from guardian_ai.db import _forged_rows
             self._send(200, json.dumps(
-                _forged_cache.get("rows", []), ensure_ascii=False))
+                _forged_rows(conn), ensure_ascii=False))
         elif self.path == "/api/doctor":
             # environment self-check - same shared logic as `doctor`;
             # read-only so it belongs in GET, not POST.
