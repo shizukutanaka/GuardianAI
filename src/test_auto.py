@@ -2722,6 +2722,124 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "chain_highwater_store_missing_fail_closed": HEADER + """
+def test():
+    import shutil, sqlite3, tempfile
+    from pathlib import Path
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _chain_highwater_presence_marker)
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            store = (Path(keydir) / '.shield_keys' /
+                     'audit_chain_highwater.db')
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'live.db')
+                empty_snapshot = os.path.join(td, 'empty.snapshot')
+                snap2 = os.path.join(td, 'snap2.db')
+                conn = init_database(path)
+                fresh = verify_audit_chain(conn)
+                assert fresh['ok'] is True, fresh
+                assert fresh['entries'] == 0, fresh
+                assert fresh['highwater_anchor'] is False, fresh
+                assert not store.exists()
+                shutil.copyfile(path, empty_snapshot)
+
+                for i in range(2):
+                    audit_log(conn, 'general', f'early{i}', f'result{i}')
+                shutil.copyfile(path, snap2)
+                for i in range(2, 5):
+                    audit_log(conn, 'general', f'later{i}', f'result{i}')
+                clean = verify_audit_chain(conn)
+                assert clean['ok'] is True, clean
+                assert clean['highwater_anchor'] is True, clean
+                marker = _chain_highwater_presence_marker(path)
+                assert marker.exists()
+                conn.close()
+
+                shutil.copyfile(snap2, path)
+                store.unlink()
+                conn = init_database(path)
+                missing = verify_audit_chain(conn)
+                conn.close()
+                assert missing['ok'] is False, missing
+                assert missing['rollback_detected'] is True, missing
+                assert missing['highwater_missing'] is True, missing
+                assert 'high-water store is missing' in missing['reason'], missing
+                assert not store.exists()
+
+                shutil.copyfile(empty_snapshot, path)
+                conn = init_database(path)
+                empty_rollback = verify_audit_chain(conn)
+                conn.close()
+                assert empty_rollback['ok'] is False, empty_rollback
+                assert empty_rollback['highwater_missing'] is True, empty_rollback
+                assert 'rollback evidence was removed' in empty_rollback['reason'], empty_rollback
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            store = (Path(keydir) / '.shield_keys' /
+                     'audit_chain_highwater.db')
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'row-deleted.db')
+                conn = init_database(path)
+                audit_log(conn, 'general', 'anchored', 'result')
+                assert verify_audit_chain(conn)['ok'] is True
+                conn.close()
+
+                resolved = str(Path(path).resolve())
+                hw = sqlite3.connect(str(store))
+                hw.execute('DELETE FROM chain_highwater WHERE db_path = ?',
+                           (resolved,))
+                hw.commit()
+                hw.close()
+                conn = init_database(path)
+                missing_row = verify_audit_chain(conn)
+                conn.close()
+                assert missing_row['ok'] is False, missing_row
+                assert missing_row['rollback_detected'] is True, missing_row
+                assert missing_row['highwater_missing'] is True, missing_row
+                assert 'high-water record is missing' in missing_row['reason'], missing_row
+                hw = sqlite3.connect(str(store))
+                row = hw.execute(
+                    'SELECT 1 FROM chain_highwater WHERE db_path = ?',
+                    (resolved,)).fetchone()
+                hw.close()
+                assert row is None
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            store = (Path(keydir) / '.shield_keys' /
+                     'audit_chain_highwater.db')
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'upgrade.db')
+                conn = init_database(path)
+                audit_log(conn, 'general', 'pre-upgrade anchor', 'result')
+                marker = _chain_highwater_presence_marker(path)
+                assert marker.exists()
+                marker.unlink()
+                conn.close()
+
+                conn = init_database(path)
+                upgraded = verify_audit_chain(conn)
+                conn.close()
+                assert upgraded['ok'] is True, upgraded
+                assert marker.exists()
+                store.unlink()
+                conn = init_database(path)
+                missing_after_upgrade = verify_audit_chain(conn)
+                conn.close()
+                assert missing_after_upgrade['ok'] is False, missing_after_upgrade
+                assert missing_after_upgrade['highwater_missing'] is True, missing_after_upgrade
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "chain_reanchored_id_gap": HEADER + """
 def test():
     import tempfile
