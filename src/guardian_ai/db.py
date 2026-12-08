@@ -349,6 +349,89 @@ def _chain_hash_version(prev: str, agent: str, request: str, result: str,
     return 0
 
 
+def verify_export_entries(entries, head) -> dict:
+    """Verify exported audit rows against the signed chain head.
+
+    Export verification must not silently supply missing metadata. In
+    particular, a missing latency_ms key is not the same as an explicit
+    JSON null: v3 rows authenticate that value, so treating absence as
+    null would make an incomplete export look fully verified. Legacy v1/v2
+    rows remain verifiable for their content chain, and the result states
+    how many rows cannot authenticate id/latency metadata."""
+    result = {
+        "ok": False, "broken_at": None, "entries": 0,
+        "legacy_hash_rows": 0, "v2_hash_rows": 0, "v3_hash_rows": 0,
+        "authenticated_fields": ["agent", "request", "result", "timestamp"],
+        "metadata_fields": ["id", "latency_ms"],
+        "metadata_authenticated_rows": 0,
+        "metadata_unauthenticated_rows": 0,
+        "reason": None,
+    }
+    if not isinstance(entries, list):
+        result["reason"] = "entries missing or not a list - export is incomplete"
+        return result
+    result["entries"] = len(entries)
+    if not isinstance(head, str):
+        result["reason"] = "signed chain head missing or invalid - export is incomplete"
+        return result
+    for pos, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            result["reason"] = f"entry at position {pos} is not an object - export is incomplete"
+            return result
+        rid = entry.get("id", _ROW_ID_UNSET)
+        if rid is _ROW_ID_UNSET:
+            result["reason"] = f"entry at position {pos} is missing id - export is incomplete"
+            return result
+        if not isinstance(rid, int) or isinstance(rid, bool):
+            result.update(broken_at=None,
+                          reason="entry id is not an integer - export is incomplete")
+            return result
+
+    prev = ""
+    for entry in sorted(entries, key=lambda item: item["id"]):
+        rid = entry["id"]
+        missing = [name for name in
+                   ("agent", "request", "result", "timestamp", "chain_hash")
+                   if name not in entry]
+        if missing:
+            result.update(
+                broken_at=rid,
+                reason="entry is missing required field(s) "
+                       f"{', '.join(missing)} - export is incomplete")
+            return result
+        latency = (entry["latency_ms"] if "latency_ms" in entry
+                   else _LATENCY_UNSET)
+        stored = entry["chain_hash"]
+        version = _chain_hash_version(
+            prev, entry["agent"], entry["request"], entry["result"],
+            entry["timestamp"], stored, latency, row_id=rid)
+        if version == 0:
+            result.update(
+                broken_at=rid,
+                key_mismatch_possible=True,
+                reason="entry content, metadata, or chain_hash was "
+                       "modified, required metadata is missing, or the "
+                       "audit key changed")
+            return result
+        if version == 1:
+            result["legacy_hash_rows"] += 1
+            result["metadata_unauthenticated_rows"] += 1
+        elif version == 2:
+            result["v2_hash_rows"] += 1
+            result["metadata_unauthenticated_rows"] += 1
+        else:
+            result["v3_hash_rows"] += 1
+            result["metadata_authenticated_rows"] += 1
+        prev = stored
+
+    if prev != head:
+        result["reason"] = ("entries chain mismatch - exported entries do "
+                            "not reach the signed head")
+        return result
+    result["ok"] = True
+    return result
+
+
 def _legacy_chain_hash(prev: str, agent: str, request: str, result: str,
                        timestamp: str) -> str:
     """The original bare-sha256 chain algo, kept only to detect intact
@@ -1200,4 +1283,4 @@ def backup_database(conn: sqlite3.Connection, out_dir: str = None) -> str:
 
 __all__ = ["init_database", "audit_log", "record_tasks", "export_audit",
            "backup_database", "verify_audit_chain", "verify_backup_chain",
-           "DB_PATH"]
+           "verify_export_entries", "DB_PATH"]

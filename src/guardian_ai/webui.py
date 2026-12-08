@@ -671,8 +671,11 @@ async function doDecrypt(){
       toast(t('decNonJson'),r.reason||'');
       return;
     }
+    const decMeta=r.metadata_unauthenticated_rows||0;
+    const decScope=r.ok?(decMeta?tf('metaPartial',{n:decMeta}):t('metaOk'))
+                        :(r.anchor||'');
     toast(r.ok?tf('decOk',{n:r.entries})
-             :tf('decInvalid',{reason:r.reason}),r.anchor||'');
+             :tf('decInvalid',{reason:r.reason}),decScope);
   }catch(e){toast(t('decFailed'),e.message)}
 }
 /* ---------- keys ---------- */
@@ -1044,7 +1047,7 @@ class _Handler(BaseHTTPRequestHandler):
         - same checks as the CLI `decrypt` command."""
         try:
             from pathlib import Path
-            from guardian_ai.db import _chain_hash_version, _state_hmac
+            from guardian_ai.db import _state_hmac, verify_export_entries
             from guardian_ai.encryption import Encryption
             length = int(self.headers.get("Content-Length", 0))
             payload = json.loads(
@@ -1077,24 +1080,27 @@ class _Handler(BaseHTTPRequestHandler):
             out = {"ok": False, "reason": "no chain_state in export"}
             if st and st.get("state_hmac") == _state_hmac(
                     st.get("row_count"), st.get("head")):
-                entries_ok = True
-                prev = ""
-                for e in sorted(data["entries"], key=lambda x: x["id"]):
-                    stored = e.get("chain_hash") or ""
-                    if not _chain_hash_version(
-                            prev, e["agent"], e["request"], e["result"],
-                            e["timestamp"], stored, e.get("latency_ms"),
-                            row_id=e["id"]):
-                        entries_ok = False
-                        break
-                    prev = stored
-                reaches_head = entries_ok and prev == st["head"]
+                entry_verify = verify_export_entries(
+                    data.get("entries"), st.get("head"))
+                reaches_head = entry_verify["ok"]
+                scope = {
+                    "legacy_hash_rows": entry_verify["legacy_hash_rows"],
+                    "v2_hash_rows": entry_verify["v2_hash_rows"],
+                    "v3_hash_rows": entry_verify["v3_hash_rows"],
+                    "metadata_authenticated_rows":
+                        entry_verify["metadata_authenticated_rows"],
+                    "metadata_unauthenticated_rows":
+                        entry_verify["metadata_unauthenticated_rows"],
+                }
                 out = ({"ok": True, "entries": st["row_count"],
-                        "anchor": f"head {st['head'][:16]}..."}
+                        "anchor": f"head {st['head'][:16]}...",
+                        **scope}
                        if reaches_head
                        else {"ok": False, "entries": st["row_count"],
                              "anchor": f"head {st['head'][:16]}...",
-                             "reason": "entries do not reach signed head"})
+                             **scope,
+                             "reason": entry_verify.get(
+                                 "reason", "entries do not reach signed head")})
             elif st:
                 out = {"ok": False, "reason": "anchor signature invalid"}
             self._send(200, json.dumps(out, ensure_ascii=False))
