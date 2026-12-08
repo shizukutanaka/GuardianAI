@@ -233,6 +233,13 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
                 os.chmod(db_path, 0o600)
         except OSError:
             pass
+    tip = conn.execute(
+        "SELECT id, chain_hash FROM audit_logs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if tip and tip[1]:
+        row_count = conn.execute(
+            "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        _record_chain_highwater(conn, tip[0], row_count, tip[1])
     return conn
 
 
