@@ -521,7 +521,14 @@ def verify_backup_chain(backup_conn: sqlite3.Connection,
     newer audit rows. A restorable backup must therefore both verify
     internally and match the live chain's authenticated head/count.
     """
-    result = verify_audit_chain(backup_conn)
+    try:
+        result = verify_audit_chain(backup_conn)
+    except sqlite3.Error as e:
+        return {"ok": False, "broken_at": None,
+                "backup_status": "incompatible-format",
+                "format_incompatible": True,
+                "reason": "backup schema is not readable as a "
+                          f"GuardianAI audit backup: {e}"}
     if not result.get("ok"):
         result["backup_status"] = "broken"
         return result

@@ -664,6 +664,85 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "backup_incompatible_format_verify": HEADER + """
+def test():
+    import base64, json, os, shutil, sqlite3, subprocess, tempfile
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                record_tasks, verify_backup_chain)
+
+    key = base64.b64encode(b'P' * 32).decode()
+    saved_key = os.environ.get('GUARDIANAI_KEY_AUDIT_CHAIN')
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            live_path = os.path.join(td, 'shield_ai.db')
+            live = init_database(live_path)
+            entry_id = audit_log(live, 'general', 'format probe', 'result')
+            record_tasks(live, 'general', 'simple',
+                         [{'type': 'think', 'description': 'format probe step'}],
+                         [{'step': 'think', 'status': 'ok'}],
+                         audit_entry_id=entry_id)
+            backup = backup_database(live, out_dir=td)
+
+            old = os.path.join(td, 'old-hmac-format.db')
+            shutil.copyfile(backup, old)
+            raw = sqlite3.connect(old)
+            rows = raw.execute(
+                'SELECT id, task_id, agent, status, priority, created_at '
+                'FROM task_queue ORDER BY id').fetchall()
+            raw.execute('DROP TABLE task_queue')
+            raw.execute('''CREATE TABLE task_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                agent TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                priority TEXT DEFAULT 'medium',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (task_id) REFERENCES tasks (id))''')
+            raw.executemany(
+                'INSERT INTO task_queue (id, task_id, agent, status, priority, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)', rows)
+            raw.commit()
+            raw.close()
+
+            snap = sqlite3.connect(f'file:{old}?mode=ro', uri=True)
+            try:
+                v = verify_backup_chain(snap, live)
+            finally:
+                snap.close()
+            assert v['ok'] is False
+            assert v['backup_status'] == 'incompatible-format'
+            assert v['format_incompatible'] is True
+            assert 'schema is not readable' in v['reason']
+            assert 'row_hmac' in v['reason']
+
+            src = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            cp = subprocess.run(
+                [sys.executable, os.path.join(src, 'main.py'),
+                 'verify', old, '--json'],
+                env=os.environ.copy(), text=True, capture_output=True,
+                timeout=20)
+            assert cp.returncode == 0, cp.stderr
+            cli = json.loads(cp.stdout)
+            assert cli['ok'] is False
+            assert cli['backup_status'] == 'incompatible-format'
+            assert cli['format_incompatible'] is True
+            assert cli['file'] == old
+            live.close()
+    finally:
+        if saved_key is None:
+            os.environ.pop('GUARDIANAI_KEY_AUDIT_CHAIN', None)
+        else:
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = saved_key
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "restore_structural_corruption_verify": HEADER + """
 def test():
     import os, shutil, tempfile
