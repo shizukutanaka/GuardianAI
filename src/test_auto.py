@@ -2092,6 +2092,85 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "webui_verify_scope_boundary": HEADER + """
+def test():
+    import shutil, sqlite3, tempfile
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai.db import (init_database, audit_log,
+                                        verify_audit_chain,
+                                        _update_chain_state)
+            import guardian_ai.webui as webui
+
+            class Executor:
+                llm = None
+
+            conn = init_database()
+            empty = webui._status_payload(conn, Executor())
+            assert empty['chain']['ok'] is True, empty['chain']
+            assert empty['chain']['entries'] == 0, empty['chain']
+
+            audit_log(conn, 'general', 'boundary append', 'result')
+            appended = webui._status_payload(conn, Executor())
+            direct = verify_audit_chain(conn)
+            assert direct['ok'] is True and direct['entries'] == 1, direct
+            assert appended['chain']['ok'] is True, appended['chain']
+            assert appended['chain']['entries'] == 1, appended['chain']
+
+            # A row appended after the first verification is outside that
+            # verification's scope. Give it a self-consistent signed tip but
+            # an invalid row MAC: the boundary-aware status check must
+            # re-verify instead of inheriting the earlier positive result.
+            cur = conn.execute(
+                'INSERT INTO audit_logs (agent, request, result, timestamp, '
+                'latency_ms, chain_hash) VALUES (?, ?, ?, ?, ?, ?)',
+                ('general', 'malformed append', 'result',
+                 '2026-01-01 00:00:00', None, '0' * 64))
+            malformed_id = cur.lastrowid
+            conn.commit()
+            _update_chain_state(conn)
+            direct = verify_audit_chain(conn)
+            assert direct['ok'] is False, direct
+            assert direct['broken_at'] == malformed_id, direct
+            widened = webui._status_payload(conn, Executor())
+            assert widened['chain']['entries'] == 2, widened['chain']
+            assert widened['chain']['ok'] is False, widened['chain']
+            assert 'full verification failed' in widened['chain']['tip']
+            conn.close()
+
+            # The same signed boundary in a DIFFERENT database is still a
+            # different verification target. Copy a clean chain, then alter
+            # a row in the copy: the copy must not inherit the clean file's
+            # positive result merely because key/count/head all match.
+            base_path = os.path.join(td, 'base.db')
+            base = init_database(base_path)
+            audit_log(base, 'general', 'clean base row', 'result')
+            clean_base = webui._status_payload(base, Executor())
+            assert clean_base['chain']['ok'] is True, clean_base['chain']
+            base.close()
+            copy_path = os.path.join(td, 'copy.db')
+            shutil.copyfile(base_path, copy_path)
+            copied = sqlite3.connect(copy_path)
+            copied.execute('DROP TRIGGER IF EXISTS audit_no_update')
+            copied.execute("UPDATE audit_logs SET result='tampered' WHERE id=1")
+            copied.commit()
+            direct = verify_audit_chain(copied)
+            assert direct['ok'] is False and direct['broken_at'] == 1, direct
+            copy_status = webui._status_payload(copied, Executor())
+            assert copy_status['chain']['ok'] is False, copy_status['chain']
+            assert 'full verification failed' in copy_status['chain']['tip']
+            copied.close()
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "chain_delimiter_boundary_tamper": HEADER + """
 def test():
     import tempfile
