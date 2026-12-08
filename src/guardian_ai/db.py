@@ -582,12 +582,64 @@ def _chain_highwater_store() -> Path:
     return data_dir() / ".shield_keys" / "audit_chain_highwater.db"
 
 
-def _chain_highwater_hmac(db_path: str, tip_id: int, row_count: int,
-                          head: str) -> str:
+def _legacy_chain_highwater_hmac(db_path: str, tip_id: int,
+                                 row_count: int, head: str) -> str:
     parts = (db_path, str(tip_id), str(row_count), head)
     body = b"guardianai-audit-chain-highwater-v1\0" + b"".join(
         _length_prefixed(part) for part in parts)
     return _hmac_sha256(body)
+
+
+def _chain_highwater_hmac(db_path: str, tip_id: int, row_count: int,
+                          head: str) -> str:
+    from guardian_ai.kms import get_key
+    parts = (db_path, str(tip_id), str(row_count), head)
+    body = b"guardianai-audit-chain-highwater-v2\0" + b"".join(
+        _length_prefixed(part) for part in parts)
+    return hmac.new(get_key("audit_chain_highwater", include_shared=False),
+                    body, hashlib.sha256).hexdigest()
+
+
+def _chain_highwater_mac_matches(version: int, db_path: str, tip_id: int,
+                                 row_count: int, head: str, mac: str) -> bool:
+    if version == 1:
+        expected = _legacy_chain_highwater_hmac(
+            db_path, tip_id, row_count, head)
+    elif version == 2:
+        expected = _chain_highwater_hmac(
+            db_path, tip_id, row_count, head)
+    else:
+        return False
+    return hmac.compare_digest(mac, expected)
+
+
+def _ensure_chain_highwater_schema(hw: sqlite3.Connection) -> None:
+    hw.execute("""
+        CREATE TABLE IF NOT EXISTS chain_highwater (
+            db_path TEXT PRIMARY KEY,
+            tip_id INTEGER NOT NULL,
+            row_count INTEGER NOT NULL,
+            head TEXT NOT NULL,
+            row_hmac TEXT NOT NULL,
+            mac_version INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+    cols = {r[1] for r in hw.execute("PRAGMA table_info(chain_highwater)")}
+    if "mac_version" not in cols:
+        hw.execute("ALTER TABLE chain_highwater ADD COLUMN "
+                   "mac_version INTEGER NOT NULL DEFAULT 1")
+
+
+def _read_chain_highwater_row(hw: sqlite3.Connection, db_path: str):
+    cols = {r[1] for r in hw.execute("PRAGMA table_info(chain_highwater)")}
+    if "mac_version" in cols:
+        return hw.execute(
+            "SELECT tip_id, row_count, head, row_hmac, mac_version "
+            "FROM chain_highwater WHERE db_path = ?", (db_path,)).fetchone()
+    row = hw.execute(
+        "SELECT tip_id, row_count, head, row_hmac FROM chain_highwater "
+        "WHERE db_path = ?", (db_path,)).fetchone()
+    return (*row, 1) if row else None
 
 
 _WORK_TABLES = ("tasks", "task_queue")
@@ -794,44 +846,41 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                 pass
         hw = sqlite3.connect(str(store), timeout=5)
         hw.execute("PRAGMA busy_timeout=5000")
-        hw.execute("""
-            CREATE TABLE IF NOT EXISTS chain_highwater (
-                db_path TEXT PRIMARY KEY,
-                tip_id INTEGER NOT NULL,
-                row_count INTEGER NOT NULL,
-                head TEXT NOT NULL,
-                row_hmac TEXT NOT NULL
-            )
-        """)
-        existing = hw.execute(
-            "SELECT tip_id, row_count, head, row_hmac FROM chain_highwater "
-            "WHERE db_path = ?", (db_path,)).fetchone()
-        if existing and tip_id > existing[0]:
-            old_tip, old_count, old_head, old_mac = existing
+        _ensure_chain_highwater_schema(hw)
+        existing = _read_chain_highwater_row(hw, db_path)
+        if existing:
+            old_tip, old_count, old_head, old_mac, old_version = existing
             valid_shape = (isinstance(old_tip, int)
                            and not isinstance(old_tip, bool)
                            and isinstance(old_count, int)
                            and not isinstance(old_count, bool)
                            and isinstance(old_head, str)
-                           and isinstance(old_mac, str))
-            expected = (_chain_highwater_hmac(db_path, old_tip, old_count,
-                                              old_head)
-                        if valid_shape else "")
-            if not valid_shape or not hmac.compare_digest(old_mac, expected):
+                           and isinstance(old_mac, str)
+                           and isinstance(old_version, int)
+                           and not isinstance(old_version, bool))
+            if not valid_shape or not _chain_highwater_mac_matches(
+                    old_version, db_path, old_tip, old_count, old_head,
+                    old_mac):
                 return False
-            anchor = conn.execute(
-                "SELECT chain_hash FROM audit_logs WHERE id = ?",
-                (old_tip,)).fetchone()
-            if not anchor or anchor[0] != old_head:
-                return False
+            if tip_id > old_tip:
+                anchor = conn.execute(
+                    "SELECT chain_hash FROM audit_logs WHERE id = ?",
+                    (old_tip,)).fetchone()
+                if not anchor or anchor[0] != old_head:
+                    return False
         mac = _chain_highwater_hmac(db_path, tip_id, row_count, head)
         hw.execute(
             "INSERT INTO chain_highwater "
-            "(db_path, tip_id, row_count, head, row_hmac) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(db_path) DO UPDATE SET "
+            "(db_path, tip_id, row_count, head, row_hmac, mac_version) "
+            "VALUES (?, ?, ?, ?, ?, 2) ON CONFLICT(db_path) DO UPDATE SET "
             "tip_id=excluded.tip_id, row_count=excluded.row_count, "
-            "head=excluded.head, row_hmac=excluded.row_hmac "
-            "WHERE excluded.tip_id > chain_highwater.tip_id",
+            "head=excluded.head, row_hmac=excluded.row_hmac, "
+            "mac_version=2 "
+            "WHERE excluded.tip_id > chain_highwater.tip_id "
+            "OR (excluded.tip_id = chain_highwater.tip_id "
+            "AND excluded.row_count = chain_highwater.row_count "
+            "AND excluded.head = chain_highwater.head "
+            "AND chain_highwater.mac_version = 1)",
             (db_path, tip_id, row_count, head, mac))
         hw.commit()
         if os.name != "nt":
@@ -857,9 +906,7 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
     try:
         hw = sqlite3.connect(store.resolve().as_uri() + "?mode=ro",
                              uri=True, timeout=5)
-        row = hw.execute(
-            "SELECT tip_id, row_count, head, row_hmac FROM chain_highwater "
-            "WHERE db_path = ?", (db_path,)).fetchone()
+        row = _read_chain_highwater_row(hw, db_path)
     except sqlite3.Error as e:
         result.update(ok=False,
                       reason="audit high-water store is unreadable: "
@@ -870,19 +917,20 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
             hw.close()
     if not row:
         return result
-    tip_id, row_count, hw_head, mac = row
+    tip_id, row_count, hw_head, mac, mac_version = row
     valid_shape = (isinstance(tip_id, int) and not isinstance(tip_id, bool)
                    and isinstance(row_count, int)
                    and not isinstance(row_count, bool)
-                   and isinstance(hw_head, str) and isinstance(mac, str))
-    expected = (_chain_highwater_hmac(db_path, tip_id, row_count, hw_head)
-                if valid_shape else "")
-    if not valid_shape or not hmac.compare_digest(mac, expected):
+                   and isinstance(hw_head, str) and isinstance(mac, str)
+                   and isinstance(mac_version, int)
+                   and not isinstance(mac_version, bool))
+    if not valid_shape or not _chain_highwater_mac_matches(
+            mac_version, db_path, tip_id, row_count, hw_head, mac):
         result.update(ok=False,
                       highwater_anchor=True,
                       key_mismatch_possible=True,
                       reason="audit high-water signature invalid - the "
-                             "high-water store was modified or the audit "
+                             "high-water store was modified or its signing "
                              "key changed")
         return result
     result.update(highwater_anchor=True, highwater_tip_id=tip_id,
