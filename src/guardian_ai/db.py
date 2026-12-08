@@ -531,6 +531,27 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                 row_hmac TEXT NOT NULL
             )
         """)
+        existing = hw.execute(
+            "SELECT tip_id, row_count, head, row_hmac FROM chain_highwater "
+            "WHERE db_path = ?", (db_path,)).fetchone()
+        if existing and tip_id > existing[0]:
+            old_tip, old_count, old_head, old_mac = existing
+            valid_shape = (isinstance(old_tip, int)
+                           and not isinstance(old_tip, bool)
+                           and isinstance(old_count, int)
+                           and not isinstance(old_count, bool)
+                           and isinstance(old_head, str)
+                           and isinstance(old_mac, str))
+            expected = (_chain_highwater_hmac(db_path, old_tip, old_count,
+                                              old_head)
+                        if valid_shape else "")
+            if not valid_shape or not hmac.compare_digest(old_mac, expected):
+                return False
+            anchor = conn.execute(
+                "SELECT chain_hash FROM audit_logs WHERE id = ?",
+                (old_tip,)).fetchone()
+            if not anchor or anchor[0] != old_head:
+                return False
         mac = _chain_highwater_hmac(db_path, tip_id, row_count, head)
         hw.execute(
             "INSERT INTO chain_highwater "
