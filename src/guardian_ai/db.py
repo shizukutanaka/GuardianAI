@@ -5,6 +5,7 @@ import os
 import sqlite3
 import stat
 import threading
+import warnings
 from pathlib import Path
 
 from guardian_ai.paths import data_dir
@@ -239,7 +240,8 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     if tip and tip[1]:
         row_count = conn.execute(
             "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
-        _record_chain_highwater(conn, tip[0], row_count, tip[1])
+        if not _record_chain_highwater(conn, tip[0], row_count, tip[1]):
+            _warn_chain_highwater_not_recorded()
     _anchor_work_signing_boundaries(conn)
     return conn
 
@@ -616,11 +618,23 @@ def _chain_highwater_presence_marker(db_path: str) -> Path:
             f"audit_chain_highwater_anchored_{digest}")
 
 
-def _record_chain_highwater_presence(db_path: str) -> None:
+def _chain_highwater_presence_present(db_path: str) -> bool:
+    try:
+        return _chain_highwater_presence_marker(db_path).is_file()
+    except OSError:
+        return False
+
+
+def _record_chain_highwater_presence(db_path: str) -> bool:
+    """Record that this database has a high-water anchor.
+
+    The marker is part of the rollback evidence, not a decorative cache:
+    a write failure therefore has to be visible to the caller instead of
+    being treated as successful best-effort metadata."""
     try:
         path = _chain_highwater_presence_marker(db_path)
-        if path.exists():
-            return
+        if os.path.lexists(path):
+            return path.is_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             try:
@@ -629,9 +643,13 @@ def _record_chain_highwater_presence(db_path: str) -> None:
                 pass
         path.write_text("1\n", encoding="ascii")
         if os.name != "nt":
-            os.chmod(path, 0o600)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        return path.is_file()
     except OSError:
-        pass
+        return False
 
 
 def _chain_highwater_schema_versioned(hw: sqlite3.Connection) -> bool:
@@ -912,16 +930,24 @@ def _work_integrity_context(conn: sqlite3.Connection, table_name: str) -> dict:
             "legacy_mismatch": legacy_mismatch}
 
 
+def _warn_chain_highwater_not_recorded() -> None:
+    warnings.warn(
+        "audit high-water anchor is missing or could not be updated; "
+        "audit verification will fail closed",
+        RuntimeWarning, stacklevel=2)
+
+
 def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                             row_count: int, head: str) -> bool:
     db_path = _main_database_path(conn)
     if not db_path:
-        return False
+        return True
     hw = None
     try:
         store = _chain_highwater_store()
         presence_marker = _chain_highwater_presence_marker(db_path)
-        if not store.exists() and presence_marker.exists():
+        marker_obstruction = os.path.lexists(presence_marker)
+        if not store.exists() and marker_obstruction:
             return False
         store.parent.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
@@ -935,7 +961,7 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
         allow_legacy_v1 = not _chain_highwater_v2_active(schema_versioned)
         _ensure_chain_highwater_schema(hw)
         existing = _read_chain_highwater_row(hw, db_path)
-        if not existing and presence_marker.exists():
+        if not existing and marker_obstruction:
             return False
         write_v2 = True
         if existing:
@@ -952,7 +978,8 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                     old_version, db_path, old_tip, old_count, old_head,
                     old_mac, allow_legacy_v1=allow_legacy_v1):
                 return False
-            _record_chain_highwater_presence(db_path)
+            if not _record_chain_highwater_presence(db_path):
+                return False
             write_v2 = False
             if tip_id > old_tip:
                 anchor = conn.execute(
@@ -983,7 +1010,8 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
         hw.commit()
         if cursor.rowcount:
             _record_chain_highwater_v2_activation()
-            _record_chain_highwater_presence(db_path)
+            if not _record_chain_highwater_presence(db_path):
+                return False
         if os.name != "nt":
             os.chmod(store, 0o600)
         return True
@@ -994,20 +1022,28 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
             hw.close()
 
 
-def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
+def _verify_chain_highwater(conn: sqlite3.Connection, rows: list,
+                            *, require_anchor: bool = True) -> dict:
     result = {"ok": True, "highwater_anchor": False}
     db_path = _main_database_path(conn)
     if not db_path:
         result["highwater_anchor"] = None
         return result
     store = _chain_highwater_store()
-    anchored = _chain_highwater_presence_marker(db_path).exists()
+    anchored = _chain_highwater_presence_present(db_path)
+    initial_anchor_required = require_anchor and bool(rows)
     if not store.exists():
         if anchored:
             result.update(
                 ok=False, highwater_missing=True,
                 reason="audit high-water store is missing after an anchor "
                        "was recorded - rollback evidence was removed")
+        elif initial_anchor_required:
+            result.update(
+                ok=False, highwater_missing=True,
+                reason="audit rows exist but the initial high-water anchor "
+                       "is missing - the anchor write failed or rollback "
+                       "evidence was removed")
         return result
     hw = None
     allow_legacy_v1 = False
@@ -1031,6 +1067,12 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
                 ok=False, highwater_missing=True,
                 reason="audit high-water record is missing after an anchor "
                        "was recorded - rollback evidence was removed")
+        elif initial_anchor_required:
+            result.update(
+                ok=False, highwater_missing=True,
+                reason="audit rows exist but the initial high-water anchor "
+                       "is missing - the anchor write failed or rollback "
+                       "evidence was removed")
         return result
     tip_id, row_count, hw_head, mac, mac_version = row
     valid_shape = (isinstance(tip_id, int) and not isinstance(tip_id, bool)
@@ -1065,6 +1107,12 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list) -> dict:
             result.update(ok=False, rollback_detected=True,
                           reason="recorded high-water audit row is missing "
                                  "or replaced - rollback or fork detected")
+            return result
+    if require_anchor and not anchored:
+        result.update(
+            ok=False, highwater_marker_missing=True,
+            reason="audit high-water presence marker is missing - the "
+                   "marker write failed or anchor evidence was removed")
     return result
 
 
@@ -1127,7 +1175,8 @@ def audit_log(conn: sqlite3.Connection, agent: str, request: str,
         except Exception:
             conn.rollback()
             raise
-        _record_chain_highwater(conn, next_id, row_count, h)
+        if not _record_chain_highwater(conn, next_id, row_count, h):
+            _warn_chain_highwater_not_recorded()
         return cur.lastrowid
 
 
@@ -1211,7 +1260,8 @@ def _audit_id_gap(conn: sqlite3.Connection, rows: list):
     return {"count": missing_count, "first": first_missing}
 
 
-def _verify_audit_chain_impl(conn: sqlite3.Connection) -> dict:
+def _verify_audit_chain_impl(conn: sqlite3.Connection,
+                             *, require_highwater_anchor: bool = True) -> dict:
     """Recompute the whole chain + the authenticated head. Returns
     {'ok': bool, 'broken_at': id|None}. The chain_state check catches
     truncation: deleting the newest rows leaves a valid-looking chain but
@@ -1274,7 +1324,8 @@ def _verify_audit_chain_impl(conn: sqlite3.Connection) -> dict:
             return _with_key_reinitialization_notice(
                 {"ok": False, "broken_at": None,
                  "reason": "tail rows deleted or head replaced"})
-    highwater = _verify_chain_highwater(conn, rows)
+    highwater = _verify_chain_highwater(
+        conn, rows, require_anchor=require_highwater_anchor)
     highwater_info = {k: v for k, v in highwater.items() if k != "ok"}
     id_gap = _audit_id_gap(conn, rows)
     if id_gap:
@@ -1318,14 +1369,21 @@ def _verify_audit_chain_impl(conn: sqlite3.Connection) -> dict:
                    "signature" if bad else None})
 
 
-def verify_audit_chain(conn: sqlite3.Connection) -> dict:
+def _verify_audit_chain_checked(conn: sqlite3.Connection,
+                                *, require_highwater_anchor: bool) -> dict:
     from guardian_ai.kms import KeyConfigurationError
     try:
-        return _verify_audit_chain_impl(conn)
+        return _verify_audit_chain_impl(
+            conn, require_highwater_anchor=require_highwater_anchor)
     except KeyConfigurationError as e:
         return {"ok": False, "broken_at": None,
                 "key_configuration_error": True,
                 "reason": str(e)}
+
+
+def verify_audit_chain(conn: sqlite3.Connection) -> dict:
+    return _verify_audit_chain_checked(
+        conn, require_highwater_anchor=True)
 
 
 def verify_backup_chain(backup_conn: sqlite3.Connection,
@@ -1340,7 +1398,8 @@ def verify_backup_chain(backup_conn: sqlite3.Connection,
     internally and match the live chain's authenticated head/count.
     """
     try:
-        result = verify_audit_chain(backup_conn)
+        result = _verify_audit_chain_checked(
+            backup_conn, require_highwater_anchor=False)
     except sqlite3.Error as e:
         return {"ok": False, "broken_at": None,
                 "backup_status": "incompatible-format",

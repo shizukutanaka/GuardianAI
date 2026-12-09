@@ -119,7 +119,7 @@ def _highwater_scope(db_path=None):
     return (exists, content, key_fp,
             _chain_highwater_key_file().exists(),
             _chain_highwater_v2_marker().exists(),
-            (_chain_highwater_presence_marker(db_path).exists()
+            (_chain_highwater_presence_marker(db_path).is_file()
              if db_path else None))
 
 
