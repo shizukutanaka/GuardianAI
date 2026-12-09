@@ -953,18 +953,16 @@ def _warn_chain_highwater_reanchored(db_path: str, when: str) -> None:
 def _chain_highwater_reanchor_event_hmac(db_path: str, occurred_at: str,
                                          tip_id: int, row_count: int,
                                          head: str, at_startup: bool) -> str:
-    """Authenticate additive trust-on-first-use evidence.
-
-    This deliberately uses the audit-chain key rather than the independent
-    high-water key: reading verify output must not create the high-water key
-    in a legacy v1 install, because key-file creation is itself part of the
-    v2-activation evidence. The event is forensic metadata, not the anchor
-    that controls rollback detection."""
+    """Authenticate additive trust-on-first-use evidence with the same
+    independent key as the high-water anchor. The event remains forensic
+    metadata rather than input to the rollback verdict."""
+    from guardian_ai.kms import get_key
     parts = (db_path, occurred_at, str(tip_id), str(row_count), head,
              "1" if at_startup else "0")
     body = b"guardianai-audit-chain-highwater-reanchor-v1\0" + b"".join(
         _length_prefixed(part) for part in parts)
-    return _hmac_sha256(body)
+    return hmac.new(get_key("audit_chain_highwater", include_shared=False),
+                    body, hashlib.sha256).hexdigest()
 
 
 def _ensure_chain_highwater_reanchor_schema(hw: sqlite3.Connection) -> None:
