@@ -374,8 +374,20 @@ verify <file> against a trust-on-first-use live chain
   live_anchor_trust_on_first_use (with the re-anchor event
   count) and the CLI prints a warning: the match does not
   independently prove the chain's continuity before its local
-  anchor. The verdict itself is unchanged - this is disclosure,
-  not a stronger or weaker check.
+presentation surfaces (CLI / web UI)
+  Backup verdicts exist only on the CLI: `verify <file>` is the
+  one place a backup is pronounced 'current', so the disclosure
+  above lives there. The web UI deliberately has no
+  backup-verify or restore surface: /api/verify returns the
+  live chain's own verify result (a trust-on-first-use adoption
+  is visible in it, and the same evidence advisories are
+  shown), and its backup action only creates a snapshot,
+  reporting the path and whether the LIVE chain was broken at
+  snapshot time - never a verdict about a backup file. Adding
+  a backup verdict to the web UI without the
+  live_anchor_trust_on_first_use disclosure would recreate
+  the overclaim the CLI fix removed; a test pins this boundary
+  (webui_no_backup_verify_surface).
 ```
 
 ## Key design decisions

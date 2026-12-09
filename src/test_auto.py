@@ -1251,6 +1251,123 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "webui_no_backup_verify_surface": HEADER + """
+def test():
+    import base64, json, os, shutil, tempfile, threading
+    import urllib.error, urllib.request, warnings
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                verify_audit_chain)
+
+    key = base64.b64encode(b'V' * 32).decode()
+    saved = {k: os.environ.get(k) for k in
+             ('GUARDIANAI_KEY_AUDIT_CHAIN', 'GUARDIANAI_DATA_DIR')}
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    try:
+        with tempfile.TemporaryDirectory() as origin, \\
+             tempfile.TemporaryDirectory() as fresh:
+            os.environ['GUARDIANAI_DATA_DIR'] = origin
+            conn = init_database(os.path.join(origin, 'shield_ai.db'))
+            for i in range(3):
+                audit_log(conn, 'general', f'origin {i}', f'result {i}')
+            foreign = backup_database(conn, out_dir=origin)
+            conn.close()
+
+            # Fresh machine: the foreign backup becomes the live DB,
+            # adopted trust-on-first-use. This is the scenario where
+            # a 'current' backup verdict borrows credibility the
+            # local anchor does not have - the CLI verify <file>
+            # discloses the adoption (live_anchor_trust_on_first_use).
+            # The web UI must not grow a backup verdict that lacks
+            # that disclosure; today it has no backup-verdict surface
+            # at all, and this test pins that boundary.
+            os.environ['GUARDIANAI_DATA_DIR'] = fresh
+            dst = os.path.join(fresh, 'shield_ai.db')
+            shutil.copyfile(foreign, dst)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                live = init_database(dst)
+            direct = verify_audit_chain(live)
+            assert direct['ok'] is True, direct
+            assert direct['highwater_trust_on_first_use_events'] >= 1, \\
+                direct
+            live.close()
+
+            import guardian_ai.webui as webui
+            real_init = webui.init_database
+            webui.init_database = lambda: real_init(dst)
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), webui._Handler)
+            srv.token = 'test-tok'
+
+            class Executor:
+                llm = None
+
+            srv.executor = Executor()
+            thread = threading.Thread(target=srv.serve_forever,
+                                      daemon=True)
+            thread.start()
+            try:
+                port = srv.server_address[1]
+
+                def call(path, method='GET', body=None):
+                    data = (json.dumps(body).encode()
+                            if body is not None else None)
+                    req = urllib.request.Request(
+                        f'http://127.0.0.1:{port}{path}', data=data,
+                        headers={'Content-Type': 'application/json',
+                                 'X-Token': 'test-tok'}, method=method)
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            return resp.status, json.loads(resp.read())
+                    except urllib.error.HTTPError as e:
+                        return e.code, {}
+
+                # /api/verify is the LIVE chain's own result, verbatim:
+                # the TOFU adoption is visible in it, and no
+                # backup-verdict fields exist that could pronounce a
+                # backup 'current' without the CLI's disclosure.
+                st, v = call('/api/verify')
+                assert st == 200, st
+                assert v['ok'] is True, v
+                assert v['entries'] == 3, v
+                assert v['highwater_trust_on_first_use_events'] >= 1, v
+                assert 'backup_status' not in v, v
+                assert 'live_anchor_trust_on_first_use' not in v, v
+                assert 'backup_entries' not in v, v
+
+                # /api/backup only creates a snapshot of the live DB:
+                # the path plus whether the LIVE chain was broken at
+                # snapshot time - never a verdict about a backup file.
+                st, b = call('/api/backup', 'POST', {})
+                assert st == 200, st
+                assert set(b) == {'path', 'chain_broken'}, b
+                assert b['chain_broken'] is False, b
+
+                # No backup-verify route: POST /api/verify is not a
+                # handled path.
+                st, _ = call('/api/verify', 'POST', {'path': foreign})
+                assert st == 404, st
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                webui.init_database = real_init
+
+            # The direct pin: wiring backup verification into the
+            # web UI must consciously revisit the disclosure, so the
+            # module must not reference the backup verifier or its
+            # verdict field.
+            src = Path(webui.__file__).read_text(encoding='utf-8')
+            assert 'verify_backup_chain' not in src
+            assert 'backup_status' not in src
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+""" + FOOTER,
+
     "backup_incompatible_format_verify": HEADER + """
 def test():
     import base64, json, os, shutil, sqlite3, subprocess, tempfile
