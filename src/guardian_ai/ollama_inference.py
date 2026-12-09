@@ -36,7 +36,12 @@ class OllamaClient:
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - host is an operator-configured local daemon (localhost by default)
                 data = json.loads(resp.read().decode())
                 return data if isinstance(data, dict) else None
-        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+        except (OSError, urllib.error.URLError, UnicodeDecodeError,
+                json.JSONDecodeError):
+            # A non-UTF-8 body is a malformed response, not a crash:
+            # whatever answers on the port (a sick daemon, a different
+            # service) must read as "unavailable" so callers fall back
+            # to the deterministic path.
             return None
 
     def _post(self, path: str, payload: Dict[str, Any], timeout: float) -> Optional[Dict[str, Any]]:
@@ -48,7 +53,8 @@ class OllamaClient:
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - operator-configured local daemon
                 data = json.loads(resp.read().decode())
                 return data if isinstance(data, dict) else None
-        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+        except (OSError, urllib.error.URLError, UnicodeDecodeError,
+                json.JSONDecodeError):
             return None
 
     def available(self) -> bool:
@@ -122,7 +128,13 @@ class OllamaClient:
         if system:
             payload["system"] = system
         data = self._post("/api/generate", payload, timeout)
-        return data.get("response") if isinstance(data, dict) else None
+        if isinstance(data, dict):
+            response = data.get("response")
+            # The declared return type is text. A non-string response
+            # field is a malformed daemon answer: report failure (None)
+            # instead of handing the caller a value it cannot use.
+            return response if isinstance(response, str) else None
+        return None
 
     def chat(self, messages: List[Dict[str, str]], model: str,
              timeout: float = 60.0) -> Optional[str]:
@@ -131,7 +143,8 @@ class OllamaClient:
                           {"model": model, "messages": messages, "stream": False},
                           timeout)
         if isinstance(data, dict) and isinstance(data.get("message"), dict):
-            return data["message"].get("content")
+            content = data["message"].get("content")
+            return content if isinstance(content, str) else None
         return None
 
 
