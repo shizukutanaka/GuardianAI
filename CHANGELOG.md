@@ -51,6 +51,11 @@ All notable changes to GuardianAI. Format follows
   advisories as the CLI) and has no backup-verify or restore
   surface, so the `verify <file>` trust-on-first-use disclosure
   has no web-UI counterpart to miss.
+- The MCP server's verification boundary is pinned by test the
+  same way: `audit_integrity` takes no path argument, returns
+  only the live chain's verify result on the default DB (a
+  trust-on-first-use adoption stays visible in it), and no
+  backup-verify tool is exposed.
 
 ## [1.0.0-rc1] - 2026-11
 
