@@ -389,12 +389,17 @@ presentation surfaces (CLI / web UI / MCP)
   server is the same: its audit_integrity tool takes no path
   argument and returns the live chain's own verify result (via
   the compliance check on the default DB), and no backup,
-  export or decrypt tool is exposed. Adding a backup verdict
+  export or decrypt tool is exposed. The CLI's ambient surface
+  is the same shape: `status --json` returns audit_integrity
+  on the live DB plus the product version and takes no file
+  argument, so `verify <file>` remains the only CLI surface
+  that can judge a backup file. Adding a backup verdict
   to the web UI or MCP without the
   live_anchor_trust_on_first_use disclosure would recreate
   the overclaim the CLI fix removed; tests pin this boundary
   (webui_no_backup_verify_surface,
-  mcp_no_backup_verify_surface).
+  mcp_no_backup_verify_surface,
+  cli_status_json_no_backup_verdict).
 ```
 
 ## Key design decisions

@@ -1523,6 +1523,84 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "cli_status_json_no_backup_verdict": HEADER + """
+def test():
+    import base64, json, os, shutil, subprocess, sys, tempfile, warnings
+    from guardian_ai import __version__
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                verify_audit_chain)
+
+    key = base64.b64encode(b'V' * 32).decode()
+    saved = {k: os.environ.get(k) for k in
+             ('GUARDIANAI_KEY_AUDIT_CHAIN', 'GUARDIANAI_DATA_DIR')}
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    try:
+        with tempfile.TemporaryDirectory() as origin, \\
+             tempfile.TemporaryDirectory() as fresh:
+            os.environ['GUARDIANAI_DATA_DIR'] = origin
+            conn = init_database(os.path.join(origin, 'shield_ai.db'))
+            for i in range(3):
+                audit_log(conn, 'general', f'origin {i}', f'result {i}')
+            foreign = backup_database(conn, out_dir=origin)
+            conn.close()
+
+            # Same scenario as the web UI / MCP boundary tests: the
+            # foreign backup becomes the live DB on a fresh machine,
+            # adopted trust-on-first-use. CLI `status --json` is the
+            # third verification-shaped surface: it documents itself
+            # as 'audit_integrity as JSON' - the same live-chain
+            # check the MCP audit_integrity tool returns - plus the
+            # product version. It takes no file argument (the exact
+            # command string is the whole surface), so it
+            # structurally cannot pronounce a verdict about a
+            # backup file. This test pins that boundary with a real
+            # CLI run, the same way the sibling surfaces are pinned.
+            os.environ['GUARDIANAI_DATA_DIR'] = fresh
+            dst = os.path.join(fresh, 'shield_ai.db')
+            shutil.copyfile(foreign, dst)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                live = init_database(dst)
+            direct = verify_audit_chain(live)
+            assert direct['ok'] is True, direct
+            assert direct['highwater_trust_on_first_use_events'] >= 1, \\
+                direct
+            live.close()
+
+            src = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            cp = subprocess.run(
+                [sys.executable, os.path.join(src, 'main.py'),
+                 'status', '--json'],
+                env=os.environ.copy(), text=True, capture_output=True,
+                timeout=60)
+            assert cp.returncode == 0, cp.stderr
+            result = json.loads(cp.stdout)
+            # The shape is audit_integrity() verbatim plus version -
+            # the same live-chain result the MCP tool returns.
+            assert set(result) == {"ok", "quick_check", "audit_entries",
+                                   "chain", "version"}, result
+            assert result["ok"] is True, result
+            assert result["audit_entries"] == 3, result
+            assert result["version"] == __version__, result
+            assert result["chain"]["entries"] == 3, result
+            # The TOFU adoption stays visible in the live result...
+            assert result["chain"][
+                "highwater_trust_on_first_use_events"] >= 1, result
+            # ...and no backup-verdict vocabulary exists that could
+            # pronounce the imported backup 'current' without the
+            # verify <file> disclosure.
+            assert 'backup_status' not in cp.stdout
+            assert 'live_anchor_trust_on_first_use' not in cp.stdout
+            assert 'backup_entries' not in cp.stdout
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+""" + FOOTER,
+
     "backup_incompatible_format_verify": HEADER + """
 def test():
     import base64, json, os, shutil, sqlite3, subprocess, tempfile
