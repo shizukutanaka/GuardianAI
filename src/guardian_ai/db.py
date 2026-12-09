@@ -240,9 +240,14 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     if tip and tip[1]:
         row_count = conn.execute(
             "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
-        if not _record_chain_highwater(conn, tip[0], row_count, tip[1],
-                                       at_startup=True):
+        activation_recorded = (
+            _record_chain_highwater_binding_activation(conn))
+        highwater_recorded = _record_chain_highwater(
+            conn, tip[0], row_count, tip[1], at_startup=True)
+        if not highwater_recorded:
             _warn_chain_highwater_not_recorded()
+        if not activation_recorded:
+            _warn_chain_highwater_binding_activation_not_recorded()
     _anchor_work_signing_boundaries(conn)
     return conn
 
@@ -1093,6 +1098,150 @@ def _chain_highwater_reanchor_binding_matches(
     return hmac.compare_digest(binding["hmac"], expected)
 
 
+def _chain_highwater_binding_activation_hmac(
+        db_path: str, observed_at: str, event_count: int,
+        event_head: str, binding_hmac: str) -> str:
+    """Authenticate the monotone fact that binding was observed active.
+
+    The row is insert-once positive evidence. It intentionally does not
+    try to prove absence when the row itself has been rolled back or
+    deleted; its presence only proves that a valid binding existed at the
+    recorded observation time."""
+    from guardian_ai.kms import get_key
+    parts = (db_path, observed_at, str(event_count), event_head,
+             binding_hmac)
+    body = (b"guardianai-audit-chain-highwater-binding-activation-v1\0"
+            + b"".join(_length_prefixed(part) for part in parts))
+    return hmac.new(get_key("audit_chain_highwater", include_shared=False),
+                    body, hashlib.sha256).hexdigest()
+
+
+def _ensure_chain_highwater_binding_activation_schema(
+        hw: sqlite3.Connection) -> None:
+    hw.execute("""
+        CREATE TABLE IF NOT EXISTS chain_highwater_binding_activation (
+            db_path TEXT PRIMARY KEY,
+            observed_at TEXT NOT NULL,
+            event_count INTEGER NOT NULL,
+            event_head TEXT NOT NULL,
+            binding_hmac TEXT NOT NULL,
+            row_hmac TEXT NOT NULL
+        )
+    """)
+
+
+def _write_chain_highwater_binding_activation(
+        hw: sqlite3.Connection, db_path: str, observed_at: str,
+        event_count: int, event_head: str, binding_hmac: str) -> int:
+    _ensure_chain_highwater_binding_activation_schema(hw)
+    mac = _chain_highwater_binding_activation_hmac(
+        db_path, observed_at, event_count, event_head, binding_hmac)
+    return hw.execute(
+        "INSERT OR IGNORE INTO chain_highwater_binding_activation "
+        "(db_path, observed_at, event_count, event_head, binding_hmac, "
+        "row_hmac) VALUES (?, ?, ?, ?, ?, ?)",
+        (db_path, observed_at, event_count, event_head, binding_hmac,
+         mac)).rowcount
+
+
+def _read_chain_highwater_binding_activation(hw: sqlite3.Connection,
+                                             db_path: str) -> dict:
+    try:
+        exists = hw.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='chain_highwater_binding_activation'").fetchone()
+        if not exists:
+            return {"status": "absent"}
+        row = hw.execute(
+            "SELECT observed_at, event_count, event_head, binding_hmac, "
+            "row_hmac FROM chain_highwater_binding_activation "
+            "WHERE db_path = ?", (db_path,)).fetchone()
+    except sqlite3.Error:
+        return {"status": "unreadable"}
+    if not row:
+        return {"status": "absent"}
+    observed_at, event_count, event_head, binding_hmac, mac = row
+    valid_shape = (isinstance(observed_at, str)
+                   and isinstance(event_count, int)
+                   and not isinstance(event_count, bool)
+                   and event_count > 0
+                   and isinstance(event_head, str)
+                   and isinstance(binding_hmac, str)
+                   and isinstance(mac, str))
+    valid = False
+    if valid_shape:
+        expected_binding = _chain_highwater_reanchor_binding_hmac(
+            db_path, event_count, event_head)
+        expected = _chain_highwater_binding_activation_hmac(
+            db_path, observed_at, event_count, event_head, binding_hmac)
+        valid = (hmac.compare_digest(binding_hmac, expected_binding)
+                 and hmac.compare_digest(mac, expected))
+    return {"status": "present", "valid": valid,
+            "observed_at": observed_at, "event_count": event_count,
+            "event_head": event_head, "binding_hmac": binding_hmac}
+
+
+def _record_chain_highwater_binding_activation(
+        conn: sqlite3.Connection) -> bool:
+    """Backfill monotone activation evidence for a currently valid binding.
+
+    Bindings written by this version record activation atomically with the
+    binding update. Stores written by guardian42/43 can already contain a
+    valid binding without activation evidence; the first write-path start
+    under this version records that positive observation before startup's
+    high-water write, without changing the binding, events, or verdict
+    semantics."""
+    db_path = _main_database_path(conn)
+    if not db_path:
+        return True
+    hw = None
+    try:
+        store = _chain_highwater_store()
+        if not store.exists():
+            return True
+        hw = sqlite3.connect(str(store), timeout=5)
+        hw.execute("PRAGMA busy_timeout=5000")
+        event_table = hw.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='chain_highwater_reanchor_event'").fetchone()
+        if not event_table:
+            return True
+        row_macs = [r[0] for r in hw.execute(
+            "SELECT row_hmac FROM chain_highwater_reanchor_event "
+            "WHERE db_path = ? ORDER BY id", (db_path,)).fetchall()]
+        binding = _read_chain_highwater_reanchor_binding(hw, db_path)
+        if not _chain_highwater_reanchor_binding_matches(
+                binding, db_path, row_macs):
+            return True
+        from datetime import datetime, timezone
+        observed_at = datetime.now(timezone.utc).isoformat(
+            timespec="seconds")
+        _write_chain_highwater_binding_activation(
+            hw, db_path, observed_at, binding["count"], binding["head"],
+            binding["hmac"])
+        hw.commit()
+        if os.name != "nt":
+            os.chmod(store, 0o600)
+        return True
+    except Exception:
+        try:
+            if hw is not None:
+                hw.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        if hw is not None:
+            hw.close()
+
+
+def _warn_chain_highwater_binding_activation_not_recorded() -> None:
+    warnings.warn(
+        "audit high-water re-anchor binding activation evidence could not "
+        "be recorded; downgrade warning coverage may be incomplete",
+        RuntimeWarning, stacklevel=2)
+
+
 def _ensure_chain_highwater_reanchor_schema(hw: sqlite3.Connection) -> None:
     hw.execute("""
         CREATE TABLE IF NOT EXISTS chain_highwater_reanchor_event (
@@ -1147,6 +1296,9 @@ def _record_chain_highwater_reanchor_event(
             if updated != 1:
                 raise sqlite3.OperationalError(
                     "high-water anchor row missing for re-anchor binding")
+            _write_chain_highwater_binding_activation(
+                hw, db_path, occurred_at, event_count, event_head,
+                binding_mac)
         pending_exists = hw.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='chain_highwater_reanchor_pending'").fetchone()
@@ -1205,6 +1357,11 @@ def _read_chain_highwater_reanchor_events(hw: sqlite3.Connection,
         "highwater_trust_on_first_use_binding_present": False,
         "highwater_trust_on_first_use_binding_valid": None,
         "highwater_trust_on_first_use_binding_mismatch": False,
+        "highwater_trust_on_first_use_binding_activation_present": False,
+        "highwater_trust_on_first_use_binding_activation_valid": None,
+        "highwater_trust_on_first_use_binding_activation_invalid": 0,
+        "highwater_trust_on_first_use_binding_activation_first_observation": None,
+        "highwater_trust_on_first_use_binding_activation_missing_binding": False,
     }
     rows = []
     unreadable = False
@@ -1262,6 +1419,25 @@ def _read_chain_highwater_reanchor_events(hw: sqlite3.Connection,
             info["highwater_trust_on_first_use_binding_present"] = True
             info["highwater_trust_on_first_use_binding_valid"] = False
             info["highwater_trust_on_first_use_binding_mismatch"] = True
+    activation = _read_chain_highwater_binding_activation(hw, db_path)
+    if activation.get("status") == "unreadable":
+        unreadable = True
+    elif activation.get("status") == "present":
+        info["highwater_trust_on_first_use_binding_activation_present"] = True
+        valid = bool(activation.get("valid"))
+        info["highwater_trust_on_first_use_binding_activation_valid"] = valid
+        if valid:
+            info["highwater_trust_on_first_use_binding_activation_first_observation"] = {
+                "observed_at": activation["observed_at"],
+                "event_count": activation["event_count"],
+                "event_head": activation["event_head"],
+                "positive_evidence_only": True,
+                "absence_of_this_evidence_does_not_disprove_downgrade": True,
+            }
+            if not info["highwater_trust_on_first_use_binding_present"]:
+                info["highwater_trust_on_first_use_binding_activation_missing_binding"] = True
+        else:
+            info["highwater_trust_on_first_use_binding_activation_invalid"] = 1
     try:
         pending_exists = hw.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -1589,8 +1765,14 @@ def audit_log(conn: sqlite3.Connection, agent: str, request: str,
         except Exception:
             conn.rollback()
             raise
-        if not _record_chain_highwater(conn, next_id, row_count, h):
+        activation_recorded = (
+            _record_chain_highwater_binding_activation(conn))
+        highwater_recorded = _record_chain_highwater(
+            conn, next_id, row_count, h)
+        if not highwater_recorded:
             _warn_chain_highwater_not_recorded()
+        if not activation_recorded:
+            _warn_chain_highwater_binding_activation_not_recorded()
         return cur.lastrowid
 
 
@@ -1813,6 +1995,14 @@ def audit_chain_evidence_advisories(verify_result: dict) -> list:
     if verify_result.get(
             "highwater_trust_on_first_use_binding_mismatch"):
         advisories.append({"code": "binding_mismatch"})
+    if verify_result.get(
+            "highwater_trust_on_first_use_binding_activation_missing_binding"):
+        advisories.append({"code": "binding_missing_after_activation"})
+    activation_invalid = verify_result.get(
+        "highwater_trust_on_first_use_binding_activation_invalid") or 0
+    if activation_invalid:
+        advisories.append({"code": "binding_activation_invalid",
+                           "count": activation_invalid})
     pending = verify_result.get(
         "highwater_trust_on_first_use_pending") or 0
     if pending:
