@@ -58,6 +58,15 @@ All notable changes to GuardianAI. Format follows
   only the live chain's verify result on the default DB (a
   trust-on-first-use adoption stays visible in it), and no
   backup-verify tool is exposed.
+- The CLI's ambient verification surface is pinned by test the
+  same way: `status --json` returns only the live chain's
+  audit_integrity result (the same shape the MCP tool returns)
+  plus the product version, and takes no file argument, so it
+  cannot pronounce a verdict about a backup file either - a
+  trust-on-first-use adoption stays visible in it as the
+  high-water event count, never as a 'current' claim. The one
+  CLI surface that judges a backup file remains `verify
+  <file>`, where the disclosure lives.
 
 ## [1.0.0-rc1] - 2026-11
 
