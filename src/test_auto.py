@@ -2585,6 +2585,8 @@ def test():
             ('general', 'legacy', 'row', ts, legacy_hash))
         conn.commit()
         _update_chain_state(conn)
+        conn.close()
+        conn = init_database(os.path.join(td, 'mixed.db'))
         v = verify_audit_chain(conn)
         assert v['ok'] is True and v['legacy_hash_rows'] == 1, v
         audit_log(conn, 'general', 'new', 'row')
@@ -2649,6 +2651,8 @@ def test():
             ('general', 'old', 'row', ts, 555, v2_hash))
         conn.commit()
         _update_chain_state(conn)
+        conn.close()
+        conn = init_database(os.path.join(td, 'mixed.db'))
         v = verify_audit_chain(conn)
         assert v['ok'] is True, v
         assert v['v2_hash_rows'] == 1, v
@@ -2840,6 +2844,127 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+
+    "chain_highwater_initial_write_failure": HEADER + """
+def test():
+    import tempfile, warnings
+    from pathlib import Path
+    from unittest import mock
+    import guardian_ai.db as dbm
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _chain_highwater_store,
+                                _chain_highwater_presence_marker,
+                                _legacy_keyed_chain_hash, _update_chain_state)
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'initial-anchor-failure.db')
+                conn = init_database(path)
+                store = _chain_highwater_store()
+                real_connect = dbm.sqlite3.connect
+
+                def failing_connect(target, *args, **kwargs):
+                    if str(target) == str(store):
+                        raise dbm.sqlite3.OperationalError(
+                            'simulated transient store write failure')
+                    return real_connect(target, *args, **kwargs)
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    with mock.patch.object(dbm.sqlite3, 'connect', failing_connect):
+                        rid = audit_log(conn, 'general', 'probe', 'result')
+                assert rid == 1
+                assert any('high-water' in str(w.message) for w in caught), caught
+                assert not store.exists()
+                assert not _chain_highwater_presence_marker(path).exists()
+                v = verify_audit_chain(conn)
+                conn.close()
+                assert v['ok'] is False, v
+                assert v.get('highwater_missing') is True, v
+                assert 'initial high-water anchor' in v['reason'], v
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'presence-failure.db')
+                conn = init_database(path)
+                store = _chain_highwater_store()
+                marker = _chain_highwater_presence_marker(path)
+                real_write_text = Path.write_text
+
+                def failing_write_text(self, *args, **kwargs):
+                    if self == marker:
+                        raise OSError('simulated presence-marker write failure')
+                    return real_write_text(self, *args, **kwargs)
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    with mock.patch.object(Path, 'write_text', failing_write_text):
+                        rid = audit_log(conn, 'general', 'probe', 'result')
+                assert rid == 1
+                assert any('high-water' in str(w.message) for w in caught), caught
+                assert store.exists()
+                assert not marker.exists()
+                v = verify_audit_chain(conn)
+                conn.close()
+                assert v['ok'] is False, v
+                assert v.get('highwater_anchor') is True, v
+                assert v.get('highwater_marker_missing') is True, v
+                assert 'presence marker' in v['reason'], v
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'init-anchor-failure.db')
+                conn = init_database(path)
+                ts = '2024-01-01 00:00:00'
+                legacy_hash = _legacy_keyed_chain_hash(
+                    '', 'general', 'legacy', 'row', ts)
+                conn.execute(
+                    'INSERT INTO audit_logs (agent, request, result, timestamp, chain_hash) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    ('general', 'legacy', 'row', ts, legacy_hash))
+                conn.commit()
+                _update_chain_state(conn)
+                conn.close()
+                store = _chain_highwater_store()
+                real_connect = dbm.sqlite3.connect
+
+                def failing_init_connect(target, *args, **kwargs):
+                    if str(target) == str(store):
+                        raise dbm.sqlite3.OperationalError(
+                            'simulated init store write failure')
+                    return real_connect(target, *args, **kwargs)
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    with mock.patch.object(dbm.sqlite3, 'connect', failing_init_connect):
+                        conn = init_database(path)
+                assert any('high-water' in str(w.message) for w in caught), caught
+                v = verify_audit_chain(conn)
+                conn.close()
+                assert v['ok'] is False, v
+                assert v.get('highwater_missing') is True, v
+                assert 'initial high-water anchor' in v['reason'], v
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                conn = init_database(os.path.join(td, 'fresh.db'))
+                fresh = verify_audit_chain(conn)
+                conn.close()
+                assert fresh['ok'] is True, fresh
+                assert fresh['entries'] == 0, fresh
+                assert fresh['highwater_anchor'] is False, fresh
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
     "chain_reanchored_id_gap": HEADER + """
 def test():
     import tempfile
