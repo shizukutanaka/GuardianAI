@@ -938,10 +938,7 @@ def _warn_chain_highwater_not_recorded() -> None:
         RuntimeWarning, stacklevel=2)
 
 
-def _warn_chain_highwater_reanchored(db_path: str) -> None:
-    from datetime import datetime, timezone
-
-    when = datetime.now(timezone.utc).isoformat(timespec="seconds")
+def _warn_chain_highwater_reanchored(db_path: str, when: str) -> None:
     warnings.warn(
         "audit high-water trust-on-first-use anchor write completed at "
         f"{when}; database: {db_path}; store: {_chain_highwater_store()}; "
@@ -951,6 +948,127 @@ def _warn_chain_highwater_reanchored(db_path: str) -> None:
         "a legitimate pre-highwater upgrade; continuity before the anchor "
         "is not independently proven",
         RuntimeWarning, stacklevel=2)
+
+
+def _chain_highwater_reanchor_event_hmac(db_path: str, occurred_at: str,
+                                         tip_id: int, row_count: int,
+                                         head: str, at_startup: bool) -> str:
+    """Authenticate additive trust-on-first-use evidence.
+
+    This deliberately uses the audit-chain key rather than the independent
+    high-water key: reading verify output must not create the high-water key
+    in a legacy v1 install, because key-file creation is itself part of the
+    v2-activation evidence. The event is forensic metadata, not the anchor
+    that controls rollback detection."""
+    parts = (db_path, occurred_at, str(tip_id), str(row_count), head,
+             "1" if at_startup else "0")
+    body = b"guardianai-audit-chain-highwater-reanchor-v1\0" + b"".join(
+        _length_prefixed(part) for part in parts)
+    return _hmac_sha256(body)
+
+
+def _ensure_chain_highwater_reanchor_schema(hw: sqlite3.Connection) -> None:
+    hw.execute("""
+        CREATE TABLE IF NOT EXISTS chain_highwater_reanchor_event (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            db_path TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            tip_id INTEGER NOT NULL,
+            row_count INTEGER NOT NULL,
+            head TEXT NOT NULL,
+            at_startup INTEGER NOT NULL,
+            row_hmac TEXT NOT NULL
+        )
+    """)
+
+
+def _record_chain_highwater_reanchor_event(
+        hw: sqlite3.Connection, db_path: str, occurred_at: str,
+        tip_id: int, row_count: int, head: str, at_startup: bool) -> bool:
+    try:
+        _ensure_chain_highwater_reanchor_schema(hw)
+        mac = _chain_highwater_reanchor_event_hmac(
+            db_path, occurred_at, tip_id, row_count, head, at_startup)
+        hw.execute(
+            "INSERT INTO chain_highwater_reanchor_event "
+            "(db_path, occurred_at, tip_id, row_count, head, at_startup, "
+            "row_hmac) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (db_path, occurred_at, tip_id, row_count, head,
+             1 if at_startup else 0, mac))
+        hw.commit()
+        return True
+    except Exception:
+        try:
+            hw.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _record_and_warn_chain_highwater_reanchored(
+        hw: sqlite3.Connection, db_path: str, tip_id: int, row_count: int,
+        head: str, at_startup: bool) -> None:
+    from datetime import datetime, timezone
+
+    when = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    persisted = _record_chain_highwater_reanchor_event(
+        hw, db_path, when, tip_id, row_count, head, at_startup)
+    _warn_chain_highwater_reanchored(db_path, when)
+    if not persisted:
+        warnings.warn(
+            "audit high-water trust-on-first-use anchor evidence could "
+            "not be persisted; only the transient warning is available",
+            RuntimeWarning, stacklevel=2)
+
+
+def _read_chain_highwater_reanchor_events(hw: sqlite3.Connection,
+                                          db_path: str) -> dict:
+    info = {
+        "highwater_trust_on_first_use_events": 0,
+        "highwater_trust_on_first_use_invalid": 0,
+        "highwater_trust_on_first_use_latest": None,
+    }
+    try:
+        exists = hw.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='chain_highwater_reanchor_event'").fetchone()
+        if not exists:
+            return info
+        rows = hw.execute(
+            "SELECT id, occurred_at, tip_id, row_count, head, at_startup, "
+            "row_hmac FROM chain_highwater_reanchor_event "
+            "WHERE db_path = ? ORDER BY id", (db_path,)).fetchall()
+    except sqlite3.Error:
+        info["highwater_trust_on_first_use_unreadable"] = True
+        return info
+    for _row_id, occurred_at, tip_id, row_count, head, at_startup, mac in rows:
+        valid_shape = (isinstance(occurred_at, str)
+                       and isinstance(tip_id, int)
+                       and not isinstance(tip_id, bool)
+                       and isinstance(row_count, int)
+                       and not isinstance(row_count, bool)
+                       and isinstance(head, str)
+                       and isinstance(at_startup, int)
+                       and not isinstance(at_startup, bool)
+                       and at_startup in (0, 1)
+                       and isinstance(mac, str))
+        expected = (_chain_highwater_reanchor_event_hmac(
+            db_path, occurred_at, tip_id, row_count, head, bool(at_startup))
+            if valid_shape else "")
+        if not valid_shape or not hmac.compare_digest(mac, expected):
+            info["highwater_trust_on_first_use_invalid"] += 1
+            continue
+        info["highwater_trust_on_first_use_events"] += 1
+        info["highwater_trust_on_first_use_latest"] = {
+            "occurred_at": occurred_at,
+            "tip_id": tip_id,
+            "row_count": row_count,
+            "head": head,
+            "at_startup": bool(at_startup),
+            "cause": "undetermined",
+            "continuity_before_anchor_independently_proven": False,
+        }
+    return info
 
 
 def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
@@ -1016,7 +1134,8 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                 write_v2 = True
         if not write_v2:
             if trust_on_first_use and completed_missing_evidence:
-                _warn_chain_highwater_reanchored(db_path)
+                _record_and_warn_chain_highwater_reanchored(
+                    hw, db_path, old_tip, old_count, old_head, at_startup)
             return True
         mac = _chain_highwater_hmac(db_path, tip_id, row_count, head)
         cursor = hw.execute(
@@ -1041,7 +1160,8 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
         if os.name != "nt":
             os.chmod(store, 0o600)
         if trust_on_first_use and completed_missing_evidence:
-            _warn_chain_highwater_reanchored(db_path)
+            _record_and_warn_chain_highwater_reanchored(
+                hw, db_path, tip_id, row_count, head, at_startup)
         return True
     except Exception:
         return False
@@ -1081,6 +1201,7 @@ def _verify_chain_highwater(conn: sqlite3.Connection, rows: list,
         schema_versioned = _chain_highwater_schema_versioned(hw)
         allow_legacy_v1 = not _chain_highwater_v2_active(schema_versioned)
         row = _read_chain_highwater_row(hw, db_path)
+        result.update(_read_chain_highwater_reanchor_events(hw, db_path))
     except sqlite3.Error as e:
         result.update(ok=False,
                       reason="audit high-water store is unreadable: "
