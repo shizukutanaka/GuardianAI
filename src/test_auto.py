@@ -295,6 +295,65 @@ def test():
     assert c.pick_model('good:1') == 'good:1'
 """ + FOOTER,
 
+    "ollama_malformed_body": HEADER + """
+def test():
+    import urllib.request
+    from guardian_ai.ollama_inference import OllamaClient
+
+    class GarbageResponse:
+        def read(self):
+            return b'\\xff\\xfe\\x00not-utf8'
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    # A body that is not UTF-8 at all (sick daemon, or a different
+    # service answering on the port) must read as 'unavailable',
+    # never raise out of the client: available() failing open with an
+    # exception would take down status/doctor and the whole request.
+    c = OllamaClient(timeout=1.0)
+    real_urlopen = urllib.request.urlopen
+    try:
+        urllib.request.urlopen = lambda req, timeout=0: GarbageResponse()
+        assert c._get('/api/tags', 1.0) is None
+        assert c._post('/api/generate', {}, 1.0) is None
+        assert c.available() is False
+        assert c.generate('prompt', 'model') is None
+        assert c.chat([{'role': 'user', 'content': 'x'}], 'model') is None
+    finally:
+        urllib.request.urlopen = real_urlopen
+
+    # The response/content fields are declared text: a non-string
+    # value is a malformed answer and must become None, not flow into
+    # callers that treat the result as text (Executor calls .strip()).
+    c2 = OllamaClient(timeout=1.0)
+    c2._post = lambda path, payload, timeout: {'response': 12345}
+    assert c2.generate('prompt', 'model') is None
+    c2._post = lambda path, payload, timeout: {'response': {'x': 1}}
+    assert c2.generate('prompt', 'model') is None
+    c2._post = lambda path, payload, timeout: {'response': 'ok'}
+    assert c2.generate('prompt', 'model') == 'ok'
+    c2._post = lambda path, payload, timeout: {
+        'message': {'content': ['a', 'b']}}
+    assert c2.chat([{'role': 'user', 'content': 'x'}], 'model') is None
+    c2._post = lambda path, payload, timeout: {
+        'message': {'content': 'ok'}}
+    assert c2.chat([{'role': 'user', 'content': 'x'}], 'model') == 'ok'
+
+    # End to end: a daemon answering with a non-string response must
+    # degrade the Executor to the deterministic answer, not kill it.
+    from guardian_ai.router import Router
+    from guardian_ai.executor import Executor
+    c3 = OllamaClient(timeout=1.0)
+    c3._get = lambda path, timeout: {'models': [{'name': 'm1'}]}
+    c3._post = lambda path, payload, timeout: {'response': 12345}
+    out = Executor(llm=c3).execute(
+        'hello world test', Router().analyze('hello world test'))
+    assert out['status'] == 'done', out.get('reason')
+    assert out['llm_model'] is None
+""" + FOOTER,
+
     "chain": HEADER + """
 def test():
     import os, tempfile
