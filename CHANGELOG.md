@@ -37,6 +37,15 @@ All notable changes to GuardianAI. Format follows
   imports no evidence; the chain is adopted trust-on-first-use with
   a signed re-anchor event and a warning, and a backup alone does
   not prove cross-machine continuity.
+- Anchor rows are retained per DB path (never implicitly deleted):
+  a DB file returning to a previously used path is still checked
+  against its original anchor, and rows for unused paths are inert
+  because every read is keyed by the live DB's exact resolved
+  path. `verify <file>` now discloses when the live chain it was
+  compared against was itself anchored trust-on-first-use on this
+  machine (`live_anchor_trust_on_first_use`, plus a CLI warning) -
+  a 'current' match proves equality with that chain, not the
+  chain's continuity before its local anchor.
 
 ## [1.0.0-rc1] - 2026-11
 

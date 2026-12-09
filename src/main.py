@@ -97,6 +97,14 @@ _CLI_STR["en"].update({
     "warn_hw_evidence_unreadable": "WARNING: high-water re-anchor "
                                    "evidence is unreadable; chain verdict "
                                    "unchanged",
+    "warn_hw_live_anchor_tofu": "WARNING: the live chain this backup "
+                                "was compared against was anchored "
+                                "trust-on-first-use on this machine "
+                                "({n} re-anchor event(s)) - the match "
+                                "proves the backup equals that chain, "
+                                "not that the chain's continuity before "
+                                "its local anchor is independently "
+                                "proven; chain verdict unchanged",
     "no_tasks": "no tasks",
     "no_forged": "no forged work-record rows",
     "showing": "(showing {shown} of {total})",
@@ -148,6 +156,14 @@ _CLI_STR["ja"].update({
                              "あります (チェーン合否は不変)",
     "warn_hw_evidence_unreadable": "警告: high-water 再アンカー証跡を読め"
                                    "ません (チェーン合否は不変)",
+    "warn_hw_live_anchor_tofu": "警告: このバックアップの比較先である "
+                                "live チェーンは、このマシンで "
+                                "trust-on-first-use によりアンカーされて"
+                                "います (再アンカー event {n} 件) - 一致が"
+                                "証明するのはバックアップがそのチェーンと"
+                                "等しいことまでで、アンカー以前の継続性は"
+                                "独立には証明されていません "
+                                "(チェーン合否は不変)",
     "no_tasks": "作業なし",
     "no_forged": "偽造作業記録行はありません",
     "showing": "({shown} / {total} 件を表示)",
@@ -183,7 +199,9 @@ def _evidence_warning_lines(verify_result: dict, lang: str) -> list:
             "pending_unfinalized": "warn_hw_pending_unfinalized",
             "pending_invalid": "warn_hw_pending_invalid",
             "event_invalid": "warn_hw_event_invalid",
-            "evidence_unreadable": "warn_hw_evidence_unreadable"}
+            "evidence_unreadable": "warn_hw_evidence_unreadable",
+            "live_anchor_trust_on_first_use":
+                "warn_hw_live_anchor_tofu"}
     return [_t(lang, keys[a["code"]], n=a.get("count"))
             for a in audit_chain_evidence_advisories(verify_result)
             if a.get("code") in keys]

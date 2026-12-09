@@ -2020,6 +2020,10 @@ def audit_chain_evidence_advisories(verify_result: dict) -> list:
                            "count": invalid})
     if verify_result.get("highwater_trust_on_first_use_unreadable"):
         advisories.append({"code": "evidence_unreadable"})
+    if verify_result.get("live_anchor_trust_on_first_use"):
+        advisories.append({"code": "live_anchor_trust_on_first_use",
+                           "count": verify_result.get(
+                               "live_trust_on_first_use_events") or 0})
     return advisories
 
 
@@ -2033,6 +2037,12 @@ def verify_backup_chain(backup_conn: sqlite3.Connection,
     restore decision - copying that snapshot over the live DB would erase
     newer audit rows. A restorable backup must therefore both verify
     internally and match the live chain's authenticated head/count.
+    When the live chain itself was adopted trust-on-first-use on this
+    machine, that adoption is reported in the result
+    (live_anchor_trust_on_first_use): the match then proves equality
+    with a chain whose pre-anchor continuity is unproven here, and
+    the presentation layer says so instead of letting 'current'
+    imply more than was shown.
     """
     try:
         result = _verify_audit_chain_checked(
@@ -2056,6 +2066,18 @@ def verify_backup_chain(backup_conn: sqlite3.Connection,
     lcount, lhead = live_state[:2] if live_state else (None, None)
     result["backup_entries"] = bcount
     result["live_entries"] = lcount
+
+    # Provenance of the comparison itself: a 'current' verdict below
+    # proves this backup equals the live chain's authenticated
+    # head/count. If that live chain was adopted trust-on-first-use on
+    # this machine (a restored or moved DB), its continuity before the
+    # local anchor is not independently proven - the verdict must not
+    # silently borrow credibility the anchor does not have, so the
+    # adoption is carried into the result for presentation.
+    live_tofu_events = live.get("highwater_trust_on_first_use_events") or 0
+    if live_tofu_events:
+        result["live_anchor_trust_on_first_use"] = True
+        result["live_trust_on_first_use_events"] = live_tofu_events
 
     live_rollback = bool(live.get("rollback_detected"))
     if not live.get("ok") and not live_rollback:

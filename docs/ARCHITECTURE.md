@@ -350,6 +350,32 @@ restore (manual file copy - no command, by design)
   signed heads - `verify <file>` against a live chain, or an
   export's signed chain_state - never by transplanting the
   high-water store or its key.
+
+anchor rows and DB paths
+  Anchor rows (and presence markers) are keyed by the main DB's
+  absolute path and are retained per path, deliberately. A DB
+  file that returns to a previously used path - a manual restore,
+  a moved data directory - is still checked against its original
+  anchor, so a stale copy cannot silently become current again
+  at its old path. A row for a path no longer in use is inert:
+  every read is keyed by the live DB's exact resolved path, so
+  orphan rows cannot misjudge, mask, or bless another path's
+  chain (measured: path change A->B, both verify independently;
+  a stale copy back at B is still rollback_detected). Orphan
+  rows are never deleted implicitly - deleting one would erase
+  that path's rollback evidence. Growth is one small row plus
+  one presence-marker file per distinct DB path ever anchored
+  on this machine.
+
+verify <file> against a trust-on-first-use live chain
+  A 'current' verdict proves the backup equals the live chain's
+  authenticated head/count. When that live chain was itself
+  adopted trust-on-first-use on this machine, the result carries
+  live_anchor_trust_on_first_use (with the re-anchor event
+  count) and the CLI prints a warning: the match does not
+  independently prove the chain's continuity before its local
+  anchor. The verdict itself is unchanged - this is disclosure,
+  not a stronger or weaker check.
 ```
 
 ## Key design decisions
