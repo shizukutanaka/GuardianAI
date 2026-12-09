@@ -374,7 +374,7 @@ verify <file> against a trust-on-first-use live chain
   live_anchor_trust_on_first_use (with the re-anchor event
   count) and the CLI prints a warning: the match does not
   independently prove the chain's continuity before its local
-presentation surfaces (CLI / web UI)
+presentation surfaces (CLI / web UI / MCP)
   Backup verdicts exist only on the CLI: `verify <file>` is the
   one place a backup is pronounced 'current', so the disclosure
   above lives there. The web UI deliberately has no
@@ -383,11 +383,16 @@ presentation surfaces (CLI / web UI)
   is visible in it, and the same evidence advisories are
   shown), and its backup action only creates a snapshot,
   reporting the path and whether the LIVE chain was broken at
-  snapshot time - never a verdict about a backup file. Adding
-  a backup verdict to the web UI without the
+  snapshot time - never a verdict about a backup file. The MCP
+  server is the same: its audit_integrity tool takes no path
+  argument and returns the live chain's own verify result (via
+  the compliance check on the default DB), and no backup,
+  export or decrypt tool is exposed. Adding a backup verdict
+  to the web UI or MCP without the
   live_anchor_trust_on_first_use disclosure would recreate
-  the overclaim the CLI fix removed; a test pins this boundary
-  (webui_no_backup_verify_surface).
+  the overclaim the CLI fix removed; tests pin this boundary
+  (webui_no_backup_verify_surface,
+  mcp_no_backup_verify_surface).
 ```
 
 ## Key design decisions

@@ -1368,6 +1368,141 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "mcp_no_backup_verify_surface": HEADER + """
+def test():
+    import base64, json, os, shutil, subprocess, sys, tempfile, warnings
+    from pathlib import Path
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                verify_audit_chain)
+
+    key = base64.b64encode(b'V' * 32).decode()
+    saved = {k: os.environ.get(k) for k in
+             ('GUARDIANAI_KEY_AUDIT_CHAIN', 'GUARDIANAI_DATA_DIR')}
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    try:
+        with tempfile.TemporaryDirectory() as origin, \\
+             tempfile.TemporaryDirectory() as fresh:
+            os.environ['GUARDIANAI_DATA_DIR'] = origin
+            conn = init_database(os.path.join(origin, 'shield_ai.db'))
+            for i in range(3):
+                audit_log(conn, 'general', f'origin {i}', f'result {i}')
+            foreign = backup_database(conn, out_dir=origin)
+            conn.close()
+
+            # Same scenario as the web UI boundary test: the foreign
+            # backup becomes the live DB on a fresh machine, adopted
+            # trust-on-first-use. A backup verdict ('current')
+            # pronounced against this live chain would borrow
+            # credibility the local anchor does not have - the CLI
+            # verify <file> discloses the adoption
+            # (live_anchor_trust_on_first_use). The MCP surface must
+            # not grow such a verdict; today audit_integrity returns
+            # the live chain's own verify result only, and this test
+            # pins that boundary with a real stdio round-trip.
+            os.environ['GUARDIANAI_DATA_DIR'] = fresh
+            dst = os.path.join(fresh, 'shield_ai.db')
+            shutil.copyfile(foreign, dst)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                live = init_database(dst)
+            direct = verify_audit_chain(live)
+            assert direct['ok'] is True, direct
+            assert direct['highwater_trust_on_first_use_events'] >= 1, \\
+                direct
+            live.close()
+
+            src = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            env = dict(os.environ, PYTHONPATH=src)
+            env['GUARDIANAI_DATA_DIR'] = fresh
+            env['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+            proc = subprocess.Popen(
+                [sys.executable, '-m', 'guardian_ai.mcp_server'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, encoding='utf-8', env=env)
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2024-11-05"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "audit_integrity", "arguments": {}}},
+                # Hostile arguments: the tool takes no path parameter,
+                # so none of these may redirect it at the backup file.
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "audit_integrity",
+                            "arguments": {"path": foreign}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": {"name": "audit_integrity",
+                            "arguments": {"db_path": foreign,
+                                          "file": foreign}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                 "params": {"name": "verify_backup",
+                            "arguments": {"path": foreign}}},
+            ]
+            payload = "\\n".join(json.dumps(r) for r in requests) + "\\n"
+            out, _ = proc.communicate(payload, timeout=60)
+            assert proc.returncode == 0, proc.returncode
+            by_id = {}
+            for line in out.splitlines():
+                msg = json.loads(line)
+                by_id[msg["id"]] = msg
+
+            # The tool set is exactly the read-only five, and
+            # audit_integrity's schema declares no parameter at all.
+            tools = {t["name"]: t for t in by_id[2]["result"]["tools"]}
+            assert set(tools) == {"classify_request", "scan_sensitive",
+                                  "redact_text", "audit_integrity",
+                                  "list_agents"}, set(tools)
+            assert tools["audit_integrity"]["inputSchema"][
+                "properties"] == {}
+
+            def body(req_id):
+                result = by_id[req_id]["result"]
+                assert result["isError"] is False, result
+                return result["content"][0]["text"]
+
+            raw = body(3)
+            result = json.loads(raw)
+            # The result is the LIVE chain's verify, verbatim in
+            # shape: the TOFU adoption is visible in it, and no
+            # backup-verdict fields exist that could pronounce the
+            # foreign backup 'current' without the CLI's disclosure.
+            assert set(result) == {"ok", "quick_check", "audit_entries",
+                                   "chain"}, result
+            assert result["ok"] is True, result
+            assert result["audit_entries"] == 3, result
+            assert result["chain"]["entries"] == 3, result
+            assert result["chain"][
+                "highwater_trust_on_first_use_events"] >= 1, result
+            assert 'backup_status' not in raw
+            assert 'live_anchor_trust_on_first_use' not in raw
+            assert 'backup_entries' not in raw
+
+            # Path-shaped arguments are ignored: the answers are the
+            # no-argument answer, about the default live DB only.
+            assert json.loads(body(4)) == result
+            assert json.loads(body(5)) == result
+
+            # No backup tool is reachable under any name.
+            assert by_id[6]["result"]["isError"] is True
+
+            # The direct pin: wiring backup verification into the
+            # MCP server must consciously revisit the disclosure, so
+            # the module must not reference the backup verifier or
+            # its verdict field.
+            import guardian_ai.mcp_server as mcp_server
+            src_text = Path(mcp_server.__file__).read_text(
+                encoding='utf-8')
+            assert 'verify_backup_chain' not in src_text
+            assert 'backup_status' not in src_text
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+""" + FOOTER,
+
     "backup_incompatible_format_verify": HEADER + """
 def test():
     import base64, json, os, shutil, sqlite3, subprocess, tempfile
