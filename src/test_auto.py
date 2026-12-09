@@ -3542,6 +3542,13 @@ def test():
             assert payload['highwater_trust_on_first_use_pending'] == 1, payload
             assert 'WARNING' not in cpj.stdout, cpj.stdout
 
+            interactive = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en'],
+                env=env, input='', capture_output=True, text=True, timeout=30)
+            assert interactive.returncode == 0, interactive.stderr
+            assert 'binding mismatch' in interactive.stdout, interactive.stdout
+            assert 'unfinished high-water re-anchor finalization' in interactive.stdout, interactive.stdout
+
             st = subprocess.run(
                 [sys.executable, main_py, '--lang', 'en', 'status'],
                 env=env, capture_output=True, text=True, timeout=30)

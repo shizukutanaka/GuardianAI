@@ -451,8 +451,9 @@ def main() -> None:
             print(_t(lang, "abort_write"))
             conn.close()
             return
-
     if not one_shot:
+        for line in _evidence_warning_lines(chain, lang):
+            print(line)
         print(_CLI_STR[lang]["banner"])
     fed = iter([one_shot]) if one_shot else None
     try:
