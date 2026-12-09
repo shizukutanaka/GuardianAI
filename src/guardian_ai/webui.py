@@ -414,6 +414,8 @@ const STR={
      backupFailed:'バックアップに失敗しました',
      evidenceWarn:'再アンカー証跡警告',
      evBinding:'high-water 再アンカー証跡の binding が不一致 - 証跡行が削除・並び替え・切り詰められた可能性があります (合否は不変)',
+     evBindingMissing:'再アンカー binding は有効化記録がありますが現在の store にはありません - legacy 様 downgrade または部分 rollback の可能性があります (合否は不変)。activation 証跡自体も除去され得るため、警告非表示は downgrade 不在の証明ではありません',
+     evActivationInvalid:'{n} 件の binding activation 記録が無効 - 証跡改竄の可能性があります (合否は不変)',
      evPending:'{n} 件の再アンカー確定が未完 - crash または書込み失敗の可能性があります (合否は不変)',
      evPendingInvalid:'{n} 件の再アンカー pending 記録が無効 - 証跡改竄の可能性があります (合否は不変)',
      evEventInvalid:'{n} 件の再アンカー event が無効 - 証跡改竄の可能性があります (合否は不変)',
@@ -470,6 +472,8 @@ const STR={
      backupFailed:'backup failed',
      evidenceWarn:'re-anchor evidence warning',
      evBinding:'high-water re-anchor evidence binding mismatch - evidence rows may have been deleted, reordered, or truncated (verdict unchanged)',
+     evBindingMissing:'re-anchor binding was activated but is absent from the current store - a legacy-like downgrade or partial rollback may have removed it (verdict unchanged). No warning does not prove there was no downgrade because activation evidence can also be removed',
+     evActivationInvalid:'{n} invalid binding activation record(s) - forensic evidence may have been tampered with (verdict unchanged)',
      evPending:'{n} unfinished re-anchor finalization record(s) - a crash or write failure may have interrupted completion (verdict unchanged)',
      evPendingInvalid:'{n} invalid re-anchor pending record(s) - forensic evidence may have been tampered with (verdict unchanged)',
      evEventInvalid:'{n} invalid re-anchor event(s) - forensic evidence may have been tampered with (verdict unchanged)',
@@ -514,6 +518,9 @@ function toast(msg,cause){
 function evidenceNotes(v){
   const out=[];
   if(v.highwater_trust_on_first_use_binding_mismatch)out.push(t('evBinding'));
+  if(v.highwater_trust_on_first_use_binding_activation_missing_binding)out.push(t('evBindingMissing'));
+  const activationInvalid=v.highwater_trust_on_first_use_binding_activation_invalid||0;
+  if(activationInvalid)out.push(tf('evActivationInvalid',{n:activationInvalid}));
   const pending=v.highwater_trust_on_first_use_pending||0;
   if(pending)out.push(tf('evPending',{n:pending}));
   const pendingInvalid=v.highwater_trust_on_first_use_pending_invalid||0;
@@ -693,6 +700,8 @@ async function doDoctor(){
     const r=await J('/api/doctor');
     const bad=(r.checks||[]).filter(c=>!c.ok);
     const warningKeys={binding_mismatch:'evBinding',
+      binding_missing_after_activation:'evBindingMissing',
+      binding_activation_invalid:'evActivationInvalid',
       pending_unfinalized:'evPending',pending_invalid:'evPendingInvalid',
       event_invalid:'evEventInvalid',evidence_unreadable:'evUnreadable'};
     const warnings=(r.checks||[]).flatMap(c=>(c.warnings||[]).map(a=>{
@@ -833,6 +842,8 @@ def _status_payload(conn, executor):
              "evidence_advisories": audit_chain_evidence_advisories(full)}
     for key in (
             "highwater_trust_on_first_use_binding_mismatch",
+            "highwater_trust_on_first_use_binding_activation_missing_binding",
+            "highwater_trust_on_first_use_binding_activation_invalid",
             "highwater_trust_on_first_use_pending",
             "highwater_trust_on_first_use_pending_invalid",
             "highwater_trust_on_first_use_invalid",

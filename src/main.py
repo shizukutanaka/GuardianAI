@@ -69,6 +69,19 @@ _CLI_STR["en"].update({
                                 "binding mismatch - evidence rows may have "
                                 "been deleted, reordered, or truncated; "
                                 "chain verdict unchanged",
+    "warn_hw_binding_missing_after_activation": "WARNING: high-water "
+                                "re-anchor binding was activated but is "
+                                "absent from the current store - a "
+                                "legacy-like downgrade or partial rollback "
+                                "may have removed it; chain verdict "
+                                "unchanged. Absence of this warning does "
+                                "not prove there was no downgrade, because "
+                                "the activation evidence itself can also "
+                                "be removed",
+    "warn_hw_binding_activation_invalid": "WARNING: {n} invalid high-water "
+                                "re-anchor binding activation record(s) - "
+                                "forensic evidence may have been tampered "
+                                "with; chain verdict unchanged",
     "warn_hw_pending_unfinalized": "WARNING: {n} unfinished high-water "
                                    "re-anchor finalization record(s) - "
                                    "a crash or write failure may have "
@@ -112,6 +125,17 @@ _CLI_STR["ja"].update({
     "warn_hw_binding_mismatch": "警告: high-water 再アンカー証跡の binding "
                                 "が不一致 - 証跡行が削除・並び替え・切り詰め"
                                 "られた可能性があります (チェーン合否は不変)",
+    "warn_hw_binding_missing_after_activation": "警告: high-water 再アンカー "
+                                "binding は有効化記録がありますが現在の store "
+                                "にはありません - legacy 様 downgrade または部分 "
+                                "rollback で除去された可能性があります "
+                                "(チェーン合否は不変)。activation 証跡自体も "
+                                "除去され得るため、この警告が無いことは "
+                                "downgrade が無かった証明にはなりません",
+    "warn_hw_binding_activation_invalid": "警告: {n} 件の high-water 再アンカー "
+                                "binding activation 記録が無効 - フォレンジック"
+                                "証跡が改竄された可能性があります "
+                                "(チェーン合否は不変)",
     "warn_hw_pending_unfinalized": "警告: high-water 再アンカー確定が {n} 件"
                                    "未完 - crash または書込み失敗で完了前に"
                                    "中断された可能性があります "
@@ -152,6 +176,10 @@ def _lang_hint() -> str:
 
 def _evidence_warning_lines(verify_result: dict, lang: str) -> list:
     keys = {"binding_mismatch": "warn_hw_binding_mismatch",
+            "binding_missing_after_activation":
+                "warn_hw_binding_missing_after_activation",
+            "binding_activation_invalid":
+                "warn_hw_binding_activation_invalid",
             "pending_unfinalized": "warn_hw_pending_unfinalized",
             "pending_invalid": "warn_hw_pending_invalid",
             "event_invalid": "warn_hw_event_invalid",

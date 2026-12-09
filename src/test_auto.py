@@ -3597,6 +3597,289 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "binding_activation_downgrade_warning": HEADER + """
+def test():
+    import json, os, sqlite3, subprocess, sys, tempfile, warnings
+    from contextlib import nullcontext
+    from pathlib import Path
+    from unittest import mock
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            os.environ['GUARDIANAI_DATA_DIR'] = os.path.join(
+                root, 'keys-initial')
+            import guardian_ai.db as dbm
+            from guardian_ai.db import (
+                init_database, audit_log, verify_audit_chain,
+                audit_chain_evidence_advisories, _chain_highwater_store,
+                _chain_highwater_presence_marker,
+                _chain_highwater_binding_activation_hmac)
+
+            def make_bound(path, patch_activation=False):
+                conn = init_database(path)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    audit_log(conn, 'general', 'first request', 'first result')
+                db_path = str(Path(path).resolve())
+                marker = _chain_highwater_presence_marker(db_path)
+                conn.close()
+                marker.unlink()
+                patcher = (mock.patch.object(
+                    dbm, '_write_chain_highwater_binding_activation',
+                    lambda *args, **kwargs: 0)
+                    if patch_activation else nullcontext())
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    with patcher:
+                        conn = init_database(path)
+                return conn, db_path
+
+            def drop_binding_schema(store):
+                hw = sqlite3.connect(str(store))
+                for col in ('reanchor_event_chain_count',
+                            'reanchor_event_chain_head',
+                            'reanchor_event_chain_hmac'):
+                    hw.execute(
+                        f'ALTER TABLE chain_highwater DROP COLUMN {col}')
+                hw.execute(
+                    'DROP TABLE IF EXISTS chain_highwater_reanchor_pending')
+                hw.commit()
+                hw.close()
+
+            # normal: activation evidence exists and the current binding is valid
+            normal_keys = os.path.join(root, 'keys-normal')
+            os.makedirs(normal_keys, exist_ok=True)
+            os.environ['GUARDIANAI_DATA_DIR'] = normal_keys
+            normal_path = os.path.join(normal_keys, 'shield_ai.db')
+            conn, db_path = make_bound(normal_path)
+            store = _chain_highwater_store()
+            hw = sqlite3.connect(str(store))
+            record = hw.execute(
+                'SELECT observed_at, event_count, event_head, binding_hmac, '
+                'row_hmac FROM chain_highwater_binding_activation '
+                'WHERE db_path = ?', (db_path,)).fetchone()
+            binding = hw.execute(
+                'SELECT reanchor_event_chain_count, '
+                'reanchor_event_chain_head, reanchor_event_chain_hmac '
+                'FROM chain_highwater WHERE db_path = ?',
+                (db_path,)).fetchone()
+            hw.close()
+            assert record is not None
+            observed_at, event_count, event_head, binding_hmac, row_mac = record
+            assert binding is not None
+            assert event_count == binding[0] == 1, (record, binding)
+            assert event_head == binding[1], (record, binding)
+            assert binding_hmac == binding[2], (record, binding)
+            assert row_mac == _chain_highwater_binding_activation_hmac(
+                db_path, observed_at, event_count, event_head, binding_hmac)
+            first_activation_record = record
+
+            # A later re-anchor may advance the binding, but the insert-once
+            # activation fact is monotone and is not rewritten downwards or
+            # replaced merely because a newer binding exists.
+            conn.close()
+            _chain_highwater_presence_marker(db_path).unlink()
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                conn = init_database(normal_path)
+            hw = sqlite3.connect(str(store))
+            later_record = hw.execute(
+                'SELECT observed_at, event_count, event_head, binding_hmac, '
+                'row_hmac FROM chain_highwater_binding_activation '
+                'WHERE db_path = ?', (db_path,)).fetchone()
+            hw.close()
+            assert later_record == first_activation_record, (
+                later_record, first_activation_record)
+
+            normal = verify_audit_chain(conn)
+            assert normal['ok'] is True, normal
+            assert normal['highwater_trust_on_first_use_binding_valid'] is True, normal
+            assert normal['highwater_trust_on_first_use_binding_activation_present'] is True, normal
+            assert normal['highwater_trust_on_first_use_binding_activation_valid'] is True, normal
+            assert normal['highwater_trust_on_first_use_binding_activation_missing_binding'] is False, normal
+            first_observation = normal['highwater_trust_on_first_use_binding_activation_first_observation']
+            assert first_observation['observed_at'] == observed_at, first_observation
+            assert first_observation['positive_evidence_only'] is True, first_observation
+            assert first_observation['absence_of_this_evidence_does_not_disprove_downgrade'] is True, first_observation
+            assert audit_chain_evidence_advisories(normal) == [], normal
+
+            # guardian41-style legacy state: unbound event evidence and no
+            # activation record. This must stay warning-free for compatibility.
+            legacy_keys = os.path.join(root, 'keys-legacy')
+            os.environ['GUARDIANAI_DATA_DIR'] = legacy_keys
+            legacy_path = os.path.join(root, 'legacy41-like.db')
+            legacy_conn, legacy_db = make_bound(
+                legacy_path, patch_activation=True)
+            legacy_store = _chain_highwater_store()
+            drop_binding_schema(legacy_store)
+            legacy = verify_audit_chain(legacy_conn)
+            assert legacy['ok'] is True, legacy
+            assert legacy['highwater_trust_on_first_use_binding_present'] is False, legacy
+            assert legacy['highwater_trust_on_first_use_binding_activation_present'] is False, legacy
+            assert legacy['highwater_trust_on_first_use_binding_activation_missing_binding'] is False, legacy
+            assert audit_chain_evidence_advisories(legacy) == [], legacy
+            legacy_conn.close()
+
+            # guardian42/43-style artifact: valid binding but no activation
+            # record yet. The next write-path startup observes the valid
+            # binding and backfills only the positive activation fact.
+            backfill_keys = os.path.join(root, 'keys-backfill')
+            os.environ['GUARDIANAI_DATA_DIR'] = backfill_keys
+            backfill_path = os.path.join(root, 'guardian42-like.db')
+            back_conn, back_db = make_bound(
+                backfill_path, patch_activation=True)
+            before_backfill = verify_audit_chain(back_conn)
+            assert before_backfill['highwater_trust_on_first_use_binding_valid'] is True, before_backfill
+            assert before_backfill['highwater_trust_on_first_use_binding_activation_present'] is False, before_backfill
+            back_conn.close()
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                back_conn = init_database(backfill_path)
+            after_backfill = verify_audit_chain(back_conn)
+            assert after_backfill['highwater_trust_on_first_use_binding_activation_present'] is True, after_backfill
+            assert after_backfill['highwater_trust_on_first_use_binding_activation_valid'] is True, after_backfill
+            assert after_backfill['highwater_trust_on_first_use_binding_activation_missing_binding'] is False, after_backfill
+            assert audit_chain_evidence_advisories(after_backfill) == [], after_backfill
+            back_conn.close()
+
+            order_keys = os.path.join(root, 'keys-order')
+            os.environ['GUARDIANAI_DATA_DIR'] = order_keys
+            order_path = os.path.join(root, 'guardian42-order.db')
+            order_conn, order_db = make_bound(
+                order_path, patch_activation=True)
+            order_store = _chain_highwater_store()
+            order_conn.close()
+            original_record_highwater = dbm._record_chain_highwater
+
+            def mutate_after_highwater(*args, **kwargs):
+                recorded = original_record_highwater(*args, **kwargs)
+                drop_binding_schema(order_store)
+                return recorded
+
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                with mock.patch.object(
+                        dbm, '_record_chain_highwater',
+                        side_effect=mutate_after_highwater):
+                    order_conn = init_database(order_path)
+            ordered = verify_audit_chain(order_conn)
+            assert ordered['highwater_trust_on_first_use_binding_activation_present'] is True, ordered
+            assert ordered['highwater_trust_on_first_use_binding_activation_valid'] is True, ordered
+            assert ordered['highwater_trust_on_first_use_binding_activation_missing_binding'] is True, ordered
+            assert 'binding_missing_after_activation' in {
+                a['code'] for a in audit_chain_evidence_advisories(ordered)}, ordered
+            order_conn.close()
+
+            # downgrade probe: activation evidence remains, but the binding
+            # schema is legacy-like. The additive warning now distinguishes
+            # this from the never-activated legacy state above.
+            os.environ['GUARDIANAI_DATA_DIR'] = normal_keys
+            drop_binding_schema(store)
+            downgraded = verify_audit_chain(conn)
+            assert downgraded['ok'] is True, downgraded
+            assert downgraded['highwater_trust_on_first_use_binding_present'] is False, downgraded
+            assert downgraded['highwater_trust_on_first_use_binding_valid'] is None, downgraded
+            assert downgraded['highwater_trust_on_first_use_binding_activation_present'] is True, downgraded
+            assert downgraded['highwater_trust_on_first_use_binding_activation_valid'] is True, downgraded
+            assert downgraded['highwater_trust_on_first_use_binding_activation_missing_binding'] is True, downgraded
+            codes = {a['code'] for a in
+                     audit_chain_evidence_advisories(downgraded)}
+            assert codes == {'binding_missing_after_activation'}, codes
+
+            from guardian_ai import webui
+            webui._chain_verify_cache = {'scope': None, 'result': None}
+            class E:
+                llm = None
+            status = webui._status_payload(conn, E())
+            status_codes = {a['code'] for a in
+                            status['chain']['evidence_advisories']}
+            assert 'binding_missing_after_activation' in status_codes, status
+            assert status['chain'][
+                'highwater_trust_on_first_use_binding_activation_missing_binding'] is True, status
+            assert 'binding_missing_after_activation' in webui._HTML
+            assert 'evBindingMissing' in webui._HTML
+            conn.close()
+
+            src_dir = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            main_py = os.path.join(src_dir, 'main.py')
+            env = os.environ.copy()
+            env['GUARDIANAI_DATA_DIR'] = normal_keys
+            env['GUARDIANAI_LANG'] = 'en'
+            cp = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'verify'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert cp.returncode == 0, cp.stderr
+            assert 'binding was activated but is absent' in cp.stdout, cp.stdout
+            assert 'does not prove there was no downgrade' in cp.stdout, cp.stdout
+            assert 'chain verdict unchanged' in cp.stdout, cp.stdout
+            cpj = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'verify', '--json'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert cpj.returncode == 0, cpj.stderr
+            payload = json.loads(cpj.stdout)
+            assert payload['ok'] is True, payload
+            assert payload[
+                'highwater_trust_on_first_use_binding_activation_missing_binding'] is True, payload
+            assert 'WARNING' not in cpj.stdout, cpj.stdout
+
+            interactive = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en'],
+                env=env, input='', capture_output=True, text=True, timeout=30)
+            assert interactive.returncode == 0, interactive.stderr
+            assert 'binding was activated but is absent' in interactive.stdout, interactive.stdout
+            st = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'status'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert st.returncode == 0, st.stderr
+            assert 'binding was activated but is absent' in st.stdout, st.stdout
+            dr = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'doctor'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert dr.returncode == 0, dr.stderr
+            assert 'binding_missing_after_activation' in dr.stdout, dr.stdout
+
+            # A forged/tampered activation row is not used as positive proof;
+            # it is itself an additive forensic warning.
+            hw = sqlite3.connect(str(store))
+            hw.execute(
+                'UPDATE chain_highwater_binding_activation '
+                'SET observed_at = observed_at || ? WHERE db_path = ?',
+                ('-tampered', db_path))
+            hw.commit()
+            hw.close()
+            conn = sqlite3.connect(normal_path)
+            tampered = verify_audit_chain(conn)
+            assert tampered['highwater_trust_on_first_use_binding_activation_invalid'] == 1, tampered
+            assert tampered['highwater_trust_on_first_use_binding_activation_valid'] is False, tampered
+            assert tampered['highwater_trust_on_first_use_binding_activation_missing_binding'] is False, tampered
+            tampered_codes = {a['code'] for a in
+                              audit_chain_evidence_advisories(tampered)}
+            assert tampered_codes == {'binding_activation_invalid'}, tampered_codes
+
+            # Positive-evidence limit: deleting the activation row makes the
+            # final state indistinguishable from never-activated legacy state,
+            # so the missing-binding warning honestly disappears.
+            hw = sqlite3.connect(str(store))
+            hw.execute(
+                'DELETE FROM chain_highwater_binding_activation '
+                'WHERE db_path = ?', (db_path,))
+            hw.commit()
+            hw.close()
+            erased = verify_audit_chain(conn)
+            assert erased['ok'] is True, erased
+            assert erased['highwater_trust_on_first_use_binding_activation_present'] is False, erased
+            assert erased['highwater_trust_on_first_use_binding_activation_missing_binding'] is False, erased
+            assert audit_chain_evidence_advisories(erased) == [], erased
+            conn.close()
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "chain_reanchored_id_gap": HEADER + """
 def test():
     import tempfile
