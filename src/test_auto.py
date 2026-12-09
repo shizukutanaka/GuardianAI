@@ -3237,6 +3237,216 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "chain_highwater_reanchor_binding_atomic": HEADER + """
+def test():
+    import sqlite3, tempfile, warnings
+    from pathlib import Path
+    from unittest import mock
+    import guardian_ai.db as dbm
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _chain_highwater_store,
+                                _chain_highwater_presence_marker,
+                                _chain_highwater_reanchor_binding_hmac,
+                                _chain_highwater_reanchor_event_chain_head)
+
+    def store_failure_patch(store):
+        real_connect = dbm.sqlite3.connect
+
+        def failing_connect(target, *args, **kwargs):
+            if str(target) == str(store):
+                raise dbm.sqlite3.OperationalError(
+                    'simulated transient store write failure')
+            return real_connect(target, *args, **kwargs)
+
+        return mock.patch.object(dbm.sqlite3, 'connect', failing_connect)
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'bound-events.db')
+                conn = init_database(path)
+                store = _chain_highwater_store()
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    with store_failure_patch(store):
+                        audit_log(conn, 'general', 'first', 'row')
+                conn.close()
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    conn = init_database(path)
+                v = verify_audit_chain(conn)
+                assert v['ok'] is True, v
+                assert v['highwater_trust_on_first_use_events'] == 1, v
+                assert v['highwater_trust_on_first_use_binding_present'] is True, v
+                assert v['highwater_trust_on_first_use_binding_valid'] is True, v
+                assert v['highwater_trust_on_first_use_binding_mismatch'] is False, v
+                assert v['highwater_trust_on_first_use_pending'] == 0, v
+
+                hw = sqlite3.connect(str(store))
+                binding = hw.execute(
+                    'SELECT reanchor_event_chain_count, '
+                    'reanchor_event_chain_head, reanchor_event_chain_hmac '
+                    'FROM chain_highwater WHERE db_path = ?',
+                    (str(Path(path).resolve()),)).fetchone()
+                event_macs = [r[0] for r in hw.execute(
+                    'SELECT row_hmac FROM chain_highwater_reanchor_event '
+                    'WHERE db_path = ? ORDER BY id',
+                    (str(Path(path).resolve()),)).fetchall()]
+                hw.close()
+                assert binding is not None
+                assert binding[0] == 1, binding
+                assert binding[1] == _chain_highwater_reanchor_event_chain_head(
+                    event_macs), (binding, event_macs)
+                assert binding[2] == _chain_highwater_reanchor_binding_hmac(
+                    str(Path(path).resolve()), binding[0], binding[1]), binding
+
+                marker = _chain_highwater_presence_marker(path)
+                marker.unlink()
+                conn.close()
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    conn = init_database(path)
+                two = verify_audit_chain(conn)
+                assert two['highwater_trust_on_first_use_events'] == 2, two
+                assert two['highwater_trust_on_first_use_binding_valid'] is True, two
+
+                hw = sqlite3.connect(str(store))
+                hw.execute(
+                    'DELETE FROM chain_highwater_reanchor_event '
+                    'WHERE db_path = ?',
+                    (str(Path(path).resolve()),))
+                hw.commit()
+                hw.close()
+                deleted = verify_audit_chain(conn)
+                assert deleted['ok'] is True, deleted
+                assert deleted['highwater_trust_on_first_use_events'] == 0, deleted
+                assert deleted['highwater_trust_on_first_use_invalid'] == 0, deleted
+                assert deleted['highwater_trust_on_first_use_binding_present'] is True, deleted
+                assert deleted['highwater_trust_on_first_use_binding_valid'] is False, deleted
+                assert deleted['highwater_trust_on_first_use_binding_mismatch'] is True, deleted
+                conn.close()
+
+                marker.unlink()
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    conn = init_database(path)
+                rebound = verify_audit_chain(conn)
+                assert rebound['ok'] is True, rebound
+                assert rebound['highwater_trust_on_first_use_events'] == 1, rebound
+                assert rebound['highwater_trust_on_first_use_binding_valid'] is False, rebound
+                assert rebound['highwater_trust_on_first_use_binding_mismatch'] is True, rebound
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'pending-event.db')
+                conn = init_database(path)
+                store = _chain_highwater_store()
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    with store_failure_patch(store):
+                        audit_log(conn, 'general', 'first', 'row')
+                conn.close()
+
+                def failing_event_schema(hw):
+                    raise dbm.sqlite3.OperationalError(
+                        'simulated finalization failure')
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    with mock.patch.object(
+                            dbm, '_ensure_chain_highwater_reanchor_schema',
+                            failing_event_schema):
+                        conn = init_database(path)
+                assert any('pending evidence remains' in str(w.message)
+                           for w in caught), [str(w.message) for w in caught]
+                v = verify_audit_chain(conn)
+                assert v['ok'] is True, v
+                assert v['highwater_trust_on_first_use_events'] == 0, v
+                assert v['highwater_trust_on_first_use_latest'] is None, v
+                assert v['highwater_trust_on_first_use_pending'] == 1, v
+                assert v['highwater_trust_on_first_use_pending_invalid'] == 0, v
+                latest = v['highwater_trust_on_first_use_pending_latest']
+                assert latest is not None, v
+                assert latest['finalized'] is False, latest
+                assert latest['tip_id'] == 1, latest
+                assert latest['row_count'] == 1, latest
+                assert latest['at_startup'] is True, latest
+                hw = sqlite3.connect(str(store))
+                hw.execute(
+                    "UPDATE chain_highwater_reanchor_pending "
+                    "SET started_at = started_at || 'tampered'")
+                hw.commit()
+                hw.close()
+                tampered = verify_audit_chain(conn)
+                assert tampered['highwater_trust_on_first_use_pending'] == 0, tampered
+                assert tampered['highwater_trust_on_first_use_pending_invalid'] == 1, tampered
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'marker-pending-event.db')
+                conn = init_database(path)
+                marker = _chain_highwater_presence_marker(path)
+                real_write_text = Path.write_text
+
+                def failing_write_text(self, *args, **kwargs):
+                    if self == marker:
+                        raise OSError('simulated presence-marker write failure')
+                    return real_write_text(self, *args, **kwargs)
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    with mock.patch.object(Path, 'write_text', failing_write_text):
+                        audit_log(conn, 'general', 'first', 'row')
+                conn.close()
+
+                def failing_event_schema(hw):
+                    raise dbm.sqlite3.OperationalError(
+                        'simulated finalization failure')
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    with mock.patch.object(
+                            dbm, '_ensure_chain_highwater_reanchor_schema',
+                            failing_event_schema):
+                        conn = init_database(path)
+                v = verify_audit_chain(conn)
+                assert v['ok'] is True, v
+                assert v['highwater_trust_on_first_use_events'] == 0, v
+                assert v['highwater_trust_on_first_use_pending'] == 1, v
+                assert v['highwater_trust_on_first_use_pending_invalid'] == 0, v
+                latest = v['highwater_trust_on_first_use_pending_latest']
+                assert latest is not None, v
+                assert latest['finalized'] is False, latest
+                assert latest['tip_id'] == 1, latest
+                assert latest['row_count'] == 1, latest
+                assert latest['at_startup'] is True, latest
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                conn = init_database(os.path.join(td, 'fresh.db'))
+                audit_log(conn, 'general', 'ordinary first row', 'result')
+                fresh = verify_audit_chain(conn)
+                assert fresh['ok'] is True, fresh
+                assert fresh['highwater_trust_on_first_use_binding_present'] is False, fresh
+                assert fresh['highwater_trust_on_first_use_binding_valid'] is None, fresh
+                assert fresh['highwater_trust_on_first_use_binding_mismatch'] is False, fresh
+                assert fresh['highwater_trust_on_first_use_pending'] == 0, fresh
+                conn.close()
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "chain_reanchored_id_gap": HEADER + """
 def test():
     import tempfile

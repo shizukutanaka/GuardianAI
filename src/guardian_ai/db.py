@@ -965,6 +965,134 @@ def _chain_highwater_reanchor_event_hmac(db_path: str, occurred_at: str,
                     body, hashlib.sha256).hexdigest()
 
 
+def _chain_highwater_reanchor_pending_hmac(
+        db_path: str, started_at: str, tip_id: int, row_count: int,
+        head: str, at_startup: bool) -> str:
+    from guardian_ai.kms import get_key
+    parts = (db_path, started_at, str(tip_id), str(row_count), head,
+             "1" if at_startup else "0")
+    body = (b"guardianai-audit-chain-highwater-reanchor-pending-v1\0"
+            + b"".join(_length_prefixed(part) for part in parts))
+    return hmac.new(get_key("audit_chain_highwater", include_shared=False),
+                    body, hashlib.sha256).hexdigest()
+
+
+def _ensure_chain_highwater_reanchor_pending_schema(
+        hw: sqlite3.Connection) -> None:
+    hw.execute("""
+        CREATE TABLE IF NOT EXISTS chain_highwater_reanchor_pending (
+            db_path TEXT PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            tip_id INTEGER NOT NULL,
+            row_count INTEGER NOT NULL,
+            head TEXT NOT NULL,
+            at_startup INTEGER NOT NULL,
+            row_hmac TEXT NOT NULL
+        )
+    """)
+
+
+def _write_chain_highwater_reanchor_pending(
+        hw: sqlite3.Connection, db_path: str, started_at: str,
+        tip_id: int, row_count: int, head: str, at_startup: bool) -> None:
+    _ensure_chain_highwater_reanchor_pending_schema(hw)
+    mac = _chain_highwater_reanchor_pending_hmac(
+        db_path, started_at, tip_id, row_count, head, at_startup)
+    hw.execute(
+        "INSERT INTO chain_highwater_reanchor_pending "
+        "(db_path, started_at, tip_id, row_count, head, at_startup, "
+        "row_hmac) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(db_path) DO UPDATE SET "
+        "started_at=excluded.started_at, tip_id=excluded.tip_id, "
+        "row_count=excluded.row_count, head=excluded.head, "
+        "at_startup=excluded.at_startup, row_hmac=excluded.row_hmac",
+        (db_path, started_at, tip_id, row_count, head,
+         1 if at_startup else 0, mac))
+
+
+def _chain_highwater_reanchor_event_chain_step(previous_head: str,
+                                                row_hmac: str) -> str:
+    parts = (previous_head, row_hmac)
+    body = (b"guardianai-audit-chain-highwater-reanchor-chain-v1\0"
+            + b"".join(_length_prefixed(part) for part in parts))
+    return hashlib.sha256(body).hexdigest()
+
+
+def _chain_highwater_reanchor_event_chain_head(row_macs: list):
+    head = ""
+    for mac in row_macs:
+        if not isinstance(mac, str):
+            return None
+        head = _chain_highwater_reanchor_event_chain_step(head, mac)
+    return head
+
+
+def _chain_highwater_reanchor_binding_hmac(db_path: str, event_count: int,
+                                           event_head: str) -> str:
+    from guardian_ai.kms import get_key
+    parts = (db_path, str(event_count), event_head)
+    body = (b"guardianai-audit-chain-highwater-reanchor-binding-v1\0"
+            + b"".join(_length_prefixed(part) for part in parts))
+    return hmac.new(get_key("audit_chain_highwater", include_shared=False),
+                    body, hashlib.sha256).hexdigest()
+
+
+def _ensure_chain_highwater_reanchor_binding_schema(
+        hw: sqlite3.Connection) -> None:
+    cols = {r[1] for r in hw.execute("PRAGMA table_info(chain_highwater)")}
+    additions = (
+        ("reanchor_event_chain_count", "INTEGER"),
+        ("reanchor_event_chain_head", "TEXT"),
+        ("reanchor_event_chain_hmac", "TEXT"),
+    )
+    for name, kind in additions:
+        if name not in cols:
+            hw.execute(f"ALTER TABLE chain_highwater ADD COLUMN "
+                       f"{name} {kind}")
+
+
+def _read_chain_highwater_reanchor_binding(hw: sqlite3.Connection,
+                                           db_path: str) -> dict:
+    try:
+        cols = {r[1] for r in hw.execute(
+            "PRAGMA table_info(chain_highwater)")}
+        names = ("reanchor_event_chain_count",
+                 "reanchor_event_chain_head",
+                 "reanchor_event_chain_hmac")
+        if any(name not in cols for name in names):
+            return {"status": "absent"}
+        row = hw.execute(
+            "SELECT reanchor_event_chain_count, reanchor_event_chain_head, "
+            "reanchor_event_chain_hmac FROM chain_highwater "
+            "WHERE db_path = ?", (db_path,)).fetchone()
+    except sqlite3.Error:
+        return {"status": "unreadable"}
+    if not row or all(value is None for value in row):
+        return {"status": "absent"}
+    if any(value is None for value in row):
+        return {"status": "malformed"}
+    count, head, mac = row
+    valid_shape = (isinstance(count, int) and not isinstance(count, bool)
+                   and isinstance(head, str) and isinstance(mac, str))
+    if not valid_shape:
+        return {"status": "malformed"}
+    return {"status": "present", "count": count, "head": head, "hmac": mac}
+
+
+def _chain_highwater_reanchor_binding_matches(
+        binding: dict, db_path: str, row_macs: list) -> bool:
+    if binding.get("status") != "present":
+        return False
+    actual_head = _chain_highwater_reanchor_event_chain_head(row_macs)
+    if actual_head is None or binding["count"] != len(row_macs):
+        return False
+    if not hmac.compare_digest(binding["head"], actual_head):
+        return False
+    expected = _chain_highwater_reanchor_binding_hmac(
+        db_path, binding["count"], binding["head"])
+    return hmac.compare_digest(binding["hmac"], expected)
+
+
 def _ensure_chain_highwater_reanchor_schema(hw: sqlite3.Connection) -> None:
     hw.execute("""
         CREATE TABLE IF NOT EXISTS chain_highwater_reanchor_event (
@@ -984,7 +1112,19 @@ def _record_chain_highwater_reanchor_event(
         hw: sqlite3.Connection, db_path: str, occurred_at: str,
         tip_id: int, row_count: int, head: str, at_startup: bool) -> bool:
     try:
+        hw.execute("BEGIN IMMEDIATE")
         _ensure_chain_highwater_reanchor_schema(hw)
+        _ensure_chain_highwater_reanchor_binding_schema(hw)
+        prior_macs = [r[0] for r in hw.execute(
+            "SELECT row_hmac FROM chain_highwater_reanchor_event "
+            "WHERE db_path = ? ORDER BY id", (db_path,)).fetchall()]
+        binding = _read_chain_highwater_reanchor_binding(hw, db_path)
+        prior_head = _chain_highwater_reanchor_event_chain_head(prior_macs)
+        can_rebind = (
+            prior_head is not None
+            and (binding.get("status") == "absent"
+                 or _chain_highwater_reanchor_binding_matches(
+                     binding, db_path, prior_macs)))
         mac = _chain_highwater_reanchor_event_hmac(
             db_path, occurred_at, tip_id, row_count, head, at_startup)
         hw.execute(
@@ -993,6 +1133,27 @@ def _record_chain_highwater_reanchor_event(
             "row_hmac) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (db_path, occurred_at, tip_id, row_count, head,
              1 if at_startup else 0, mac))
+        if can_rebind:
+            event_count = len(prior_macs) + 1
+            event_head = _chain_highwater_reanchor_event_chain_step(
+                prior_head, mac)
+            binding_mac = _chain_highwater_reanchor_binding_hmac(
+                db_path, event_count, event_head)
+            updated = hw.execute(
+                "UPDATE chain_highwater SET reanchor_event_chain_count=?, "
+                "reanchor_event_chain_head=?, reanchor_event_chain_hmac=? "
+                "WHERE db_path=?",
+                (event_count, event_head, binding_mac, db_path)).rowcount
+            if updated != 1:
+                raise sqlite3.OperationalError(
+                    "high-water anchor row missing for re-anchor binding")
+        pending_exists = hw.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='chain_highwater_reanchor_pending'").fetchone()
+        if pending_exists:
+            hw.execute(
+                "DELETE FROM chain_highwater_reanchor_pending "
+                "WHERE db_path = ?", (db_path,))
         hw.commit()
         return True
     except Exception:
@@ -1013,10 +1174,23 @@ def _record_and_warn_chain_highwater_reanchored(
         hw, db_path, when, tip_id, row_count, head, at_startup)
     _warn_chain_highwater_reanchored(db_path, when)
     if not persisted:
-        warnings.warn(
-            "audit high-water trust-on-first-use anchor evidence could "
-            "not be persisted; only the transient warning is available",
-            RuntimeWarning, stacklevel=2)
+        pending_survives = False
+        try:
+            pending_survives = hw.execute(
+                "SELECT 1 FROM chain_highwater_reanchor_pending "
+                "WHERE db_path = ?", (db_path,)).fetchone() is not None
+        except Exception:
+            pass
+        if pending_survives:
+            message = (
+                "audit high-water trust-on-first-use anchor evidence could "
+                "not be finalized; authenticated pending evidence remains "
+                "in the high-water store")
+        else:
+            message = (
+                "audit high-water trust-on-first-use anchor evidence could "
+                "not be persisted; only the transient warning is available")
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
 
 
 def _read_chain_highwater_reanchor_events(hw: sqlite3.Connection,
@@ -1025,47 +1199,112 @@ def _read_chain_highwater_reanchor_events(hw: sqlite3.Connection,
         "highwater_trust_on_first_use_events": 0,
         "highwater_trust_on_first_use_invalid": 0,
         "highwater_trust_on_first_use_latest": None,
+        "highwater_trust_on_first_use_pending": 0,
+        "highwater_trust_on_first_use_pending_invalid": 0,
+        "highwater_trust_on_first_use_pending_latest": None,
+        "highwater_trust_on_first_use_binding_present": False,
+        "highwater_trust_on_first_use_binding_valid": None,
+        "highwater_trust_on_first_use_binding_mismatch": False,
     }
+    rows = []
+    unreadable = False
     try:
         exists = hw.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='chain_highwater_reanchor_event'").fetchone()
-        if not exists:
-            return info
-        rows = hw.execute(
-            "SELECT id, occurred_at, tip_id, row_count, head, at_startup, "
-            "row_hmac FROM chain_highwater_reanchor_event "
-            "WHERE db_path = ? ORDER BY id", (db_path,)).fetchall()
+        if exists:
+            rows = hw.execute(
+                "SELECT id, occurred_at, tip_id, row_count, head, "
+                "at_startup, row_hmac FROM chain_highwater_reanchor_event "
+                "WHERE db_path = ? ORDER BY id", (db_path,)).fetchall()
     except sqlite3.Error:
+        rows = None
+        unreadable = True
+    row_macs = []
+    if rows is not None:
+        for (_row_id, occurred_at, tip_id, row_count, head, at_startup,
+             mac) in rows:
+            row_macs.append(mac)
+            valid_shape = (isinstance(occurred_at, str)
+                           and isinstance(tip_id, int)
+                           and not isinstance(tip_id, bool)
+                           and isinstance(row_count, int)
+                           and not isinstance(row_count, bool)
+                           and isinstance(head, str)
+                           and isinstance(at_startup, int)
+                           and not isinstance(at_startup, bool)
+                           and at_startup in (0, 1)
+                           and isinstance(mac, str))
+            expected = (_chain_highwater_reanchor_event_hmac(
+                db_path, occurred_at, tip_id, row_count, head,
+                bool(at_startup)) if valid_shape else "")
+            if not valid_shape or not hmac.compare_digest(mac, expected):
+                info["highwater_trust_on_first_use_invalid"] += 1
+                continue
+            info["highwater_trust_on_first_use_events"] += 1
+            info["highwater_trust_on_first_use_latest"] = {
+                "occurred_at": occurred_at,
+                "tip_id": tip_id,
+                "row_count": row_count,
+                "head": head,
+                "at_startup": bool(at_startup),
+                "cause": "undetermined",
+                "continuity_before_anchor_independently_proven": False,
+            }
+        binding = _read_chain_highwater_reanchor_binding(hw, db_path)
+        if binding.get("status") == "present":
+            valid = _chain_highwater_reanchor_binding_matches(
+                binding, db_path, row_macs)
+            info["highwater_trust_on_first_use_binding_present"] = True
+            info["highwater_trust_on_first_use_binding_valid"] = valid
+            info["highwater_trust_on_first_use_binding_mismatch"] = not valid
+        elif binding.get("status") in ("malformed", "unreadable"):
+            info["highwater_trust_on_first_use_binding_present"] = True
+            info["highwater_trust_on_first_use_binding_valid"] = False
+            info["highwater_trust_on_first_use_binding_mismatch"] = True
+    try:
+        pending_exists = hw.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='chain_highwater_reanchor_pending'").fetchone()
+        pending_rows = (hw.execute(
+            "SELECT started_at, tip_id, row_count, head, at_startup, "
+            "row_hmac FROM chain_highwater_reanchor_pending "
+            "WHERE db_path = ? ORDER BY started_at", (db_path,)).fetchall()
+            if pending_exists else [])
+    except sqlite3.Error:
+        pending_rows = None
+        unreadable = True
+    if pending_rows is not None:
+        for started_at, tip_id, row_count, head, at_startup, mac in pending_rows:
+            valid_shape = (isinstance(started_at, str)
+                           and isinstance(tip_id, int)
+                           and not isinstance(tip_id, bool)
+                           and isinstance(row_count, int)
+                           and not isinstance(row_count, bool)
+                           and isinstance(head, str)
+                           and isinstance(at_startup, int)
+                           and not isinstance(at_startup, bool)
+                           and at_startup in (0, 1)
+                           and isinstance(mac, str))
+            expected = (_chain_highwater_reanchor_pending_hmac(
+                db_path, started_at, tip_id, row_count, head,
+                bool(at_startup)) if valid_shape else "")
+            if not valid_shape or not hmac.compare_digest(mac, expected):
+                info["highwater_trust_on_first_use_pending_invalid"] += 1
+                continue
+            info["highwater_trust_on_first_use_pending"] += 1
+            info["highwater_trust_on_first_use_pending_latest"] = {
+                "started_at": started_at,
+                "tip_id": tip_id,
+                "row_count": row_count,
+                "head": head,
+                "at_startup": bool(at_startup),
+                "finalized": False,
+                "cause": "undetermined",
+                "continuity_before_anchor_independently_proven": False,
+            }
+    if unreadable:
         info["highwater_trust_on_first_use_unreadable"] = True
-        return info
-    for _row_id, occurred_at, tip_id, row_count, head, at_startup, mac in rows:
-        valid_shape = (isinstance(occurred_at, str)
-                       and isinstance(tip_id, int)
-                       and not isinstance(tip_id, bool)
-                       and isinstance(row_count, int)
-                       and not isinstance(row_count, bool)
-                       and isinstance(head, str)
-                       and isinstance(at_startup, int)
-                       and not isinstance(at_startup, bool)
-                       and at_startup in (0, 1)
-                       and isinstance(mac, str))
-        expected = (_chain_highwater_reanchor_event_hmac(
-            db_path, occurred_at, tip_id, row_count, head, bool(at_startup))
-            if valid_shape else "")
-        if not valid_shape or not hmac.compare_digest(mac, expected):
-            info["highwater_trust_on_first_use_invalid"] += 1
-            continue
-        info["highwater_trust_on_first_use_events"] += 1
-        info["highwater_trust_on_first_use_latest"] = {
-            "occurred_at": occurred_at,
-            "tip_id": tip_id,
-            "row_count": row_count,
-            "head": head,
-            "at_startup": bool(at_startup),
-            "cause": "undetermined",
-            "continuity_before_anchor_independently_proven": False,
-        }
     return info
 
 
@@ -1102,6 +1341,7 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
             or (existing and not marker_obstruction))
         completed_missing_evidence = False
         write_v2 = True
+        event_tip, event_count, event_head = tip_id, row_count, head
         if existing:
             old_tip, old_count, old_head, old_mac, old_version = existing
             valid_shape = (isinstance(old_tip, int)
@@ -1116,20 +1356,47 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                     old_version, db_path, old_tip, old_count, old_head,
                     old_mac, allow_legacy_v1=allow_legacy_v1):
                 return False
+            write_v2 = False
+            if tip_id > old_tip:
+                write_v2 = True
+            elif (tip_id == old_tip and row_count == old_count
+                  and head == old_head and old_version == 1):
+                write_v2 = True
+            if not write_v2:
+                event_tip = old_tip
+                event_count = old_count
+                event_head = old_head
+        if trust_on_first_use:
+            from datetime import datetime, timezone
+            started_at = datetime.now(timezone.utc).isoformat(
+                timespec="seconds")
+            try:
+                _write_chain_highwater_reanchor_pending(
+                    hw, db_path, started_at, event_tip, event_count,
+                    event_head, at_startup)
+            except Exception:
+                try:
+                    hw.rollback()
+                except Exception:
+                    pass
+        if existing:
+            if trust_on_first_use:
+                try:
+                    hw.commit()
+                except Exception:
+                    try:
+                        hw.rollback()
+                    except Exception:
+                        pass
             if not _record_chain_highwater_presence(db_path):
                 return False
             completed_missing_evidence = not marker_obstruction
-            write_v2 = False
             if tip_id > old_tip:
                 anchor = conn.execute(
                     "SELECT chain_hash FROM audit_logs WHERE id = ?",
                     (old_tip,)).fetchone()
                 if not anchor or anchor[0] != old_head:
                     return False
-                write_v2 = True
-            elif (tip_id == old_tip and row_count == old_count
-                  and head == old_head and old_version == 1):
-                write_v2 = True
         if not write_v2:
             if trust_on_first_use and completed_missing_evidence:
                 _record_and_warn_chain_highwater_reanchored(
