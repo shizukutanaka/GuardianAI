@@ -1102,6 +1102,155 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "anchor_rows_retained_per_path": HEADER + """
+def test():
+    import base64, os, shutil, sqlite3, tempfile, warnings
+    from pathlib import Path
+    from guardian_ai.db import (init_database, audit_log,
+                                verify_audit_chain)
+
+    key = base64.b64encode(b'T' * 32).decode()
+    saved_key = os.environ.get('GUARDIANAI_KEY_AUDIT_CHAIN')
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            pa = os.path.join(td, 'a', 'shield_ai.db')
+            Path(pa).parent.mkdir(parents=True)
+            conn = init_database(pa)
+            for i in range(3):
+                audit_log(conn, 'general', f'a {i}', f'result {i}')
+            conn.close()
+
+            # DB path change (manual copy, same machine and keys):
+            # the new path is adopted trust-on-first-use and the old
+            # path's anchor row stays in the store.
+            pb = os.path.join(td, 'b', 'shield_ai.db')
+            Path(pb).parent.mkdir(parents=True)
+            shutil.copyfile(pa, pb)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                conn = init_database(pb)
+            audit_log(conn, 'general', 'b 3', 'result 3')
+            v = verify_audit_chain(conn)
+            assert v['ok'] is True and v['highwater_tip_id'] == 4, v
+            conn.close()
+
+            store = Path(td) / '.shield_keys' / 'audit_chain_highwater.db'
+            hw = sqlite3.connect(str(store))
+            try:
+                rows = {r[0]: r[1] for r in hw.execute(
+                    'SELECT db_path, tip_id FROM chain_highwater')}
+            finally:
+                hw.close()
+            assert rows == {str(Path(pa).resolve()): 3,
+                            str(Path(pb).resolve()): 4}, rows
+
+            # the retained (orphan) row still validates path A exactly
+            conn = init_database(pa)
+            v = verify_audit_chain(conn)
+            assert v['ok'] is True and v['highwater_tip_id'] == 3, v
+            conn.close()
+
+            # and it does not bless a stale copy at path B: B's own
+            # anchor still detects the rollback.
+            shutil.copyfile(pa, pb)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                conn = init_database(pb)
+            v = verify_audit_chain(conn)
+            assert v['ok'] is False and v['rollback_detected'] is True, v
+            conn.close()
+    finally:
+        if saved_key is None:
+            os.environ.pop('GUARDIANAI_KEY_AUDIT_CHAIN', None)
+        else:
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = saved_key
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
+    "verify_backup_discloses_live_tofu_anchor": HEADER + """
+def test():
+    import base64, os, shutil, sqlite3, tempfile, warnings
+    from guardian_ai.db import (init_database, audit_log, backup_database,
+                                verify_backup_chain,
+                                audit_chain_evidence_advisories)
+
+    key = base64.b64encode(b'U' * 32).decode()
+    saved_key = os.environ.get('GUARDIANAI_KEY_AUDIT_CHAIN')
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = key
+    try:
+        with tempfile.TemporaryDirectory() as origin:
+            os.environ['GUARDIANAI_DATA_DIR'] = origin
+            conn = init_database(os.path.join(origin, 'shield_ai.db'))
+            for i in range(3):
+                audit_log(conn, 'general', f'origin {i}', f'result {i}')
+            foreign = backup_database(conn, out_dir=origin)
+            conn.close()
+
+            # Fresh machine, same key material: the backup file is
+            # adopted as the live DB trust-on-first-use. A 'current'
+            # verdict against that live chain must disclose the
+            # adoption - the match proves equality with the adopted
+            # chain, not continuity before its local anchor.
+            with tempfile.TemporaryDirectory() as fresh:
+                os.environ['GUARDIANAI_DATA_DIR'] = fresh
+                dst = os.path.join(fresh, 'shield_ai.db')
+                shutil.copyfile(foreign, dst)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    live = init_database(dst)
+                snap = sqlite3.connect(f'file:{foreign}?mode=ro',
+                                       uri=True)
+                try:
+                    v = verify_backup_chain(snap, live)
+                finally:
+                    snap.close()
+                assert v['ok'] is True, v
+                assert v['backup_status'] == 'current', v
+                assert v['live_anchor_trust_on_first_use'] is True, v
+                assert v['live_trust_on_first_use_events'] >= 1, v
+                codes = [a['code'] for a in
+                         audit_chain_evidence_advisories(v)]
+                assert 'live_anchor_trust_on_first_use' in codes, codes
+                live.close()
+
+            # Control: a same-machine current backup whose live chain
+            # was never adopted carries no such disclosure.
+            with tempfile.TemporaryDirectory() as home:
+                os.environ['GUARDIANAI_DATA_DIR'] = home
+                live = init_database(os.path.join(home, 'shield_ai.db'))
+                for i in range(2):
+                    audit_log(live, 'general', f'home {i}', f'result {i}')
+                own = backup_database(live, out_dir=home)
+                snap = sqlite3.connect(f'file:{own}?mode=ro', uri=True)
+                try:
+                    v = verify_backup_chain(snap, live)
+                finally:
+                    snap.close()
+                assert v['ok'] is True, v
+                assert v['backup_status'] == 'current', v
+                assert 'live_anchor_trust_on_first_use' not in v, v
+                codes = [a['code'] for a in
+                         audit_chain_evidence_advisories(v)]
+                assert 'live_anchor_trust_on_first_use' not in codes, codes
+                live.close()
+    finally:
+        if saved_key is None:
+            os.environ.pop('GUARDIANAI_KEY_AUDIT_CHAIN', None)
+        else:
+            os.environ['GUARDIANAI_KEY_AUDIT_CHAIN'] = saved_key
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "backup_incompatible_format_verify": HEADER + """
 def test():
     import base64, json, os, shutil, sqlite3, subprocess, tempfile
