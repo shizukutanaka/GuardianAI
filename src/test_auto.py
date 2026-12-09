@@ -3447,6 +3447,156 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
 
+    "reanchor_evidence_human_warnings": HEADER + """
+def test():
+    import json, sqlite3, subprocess, tempfile, warnings
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            import guardian_ai.db as dbm
+            from guardian_ai.db import (
+                init_database, audit_log, verify_audit_chain,
+                audit_chain_evidence_advisories,
+                _chain_highwater_store, _chain_highwater_presence_marker,
+                _chain_highwater_reanchor_pending_hmac,
+                _ensure_chain_highwater_reanchor_pending_schema)
+
+            assert audit_chain_evidence_advisories({
+                'highwater_trust_on_first_use_binding_present': False,
+                'highwater_trust_on_first_use_binding_valid': None,
+                'highwater_trust_on_first_use_binding_mismatch': False,
+                'highwater_trust_on_first_use_pending': 0,
+                'highwater_trust_on_first_use_pending_invalid': 0,
+                'highwater_trust_on_first_use_invalid': 0,
+            }) == []
+
+            conn = init_database()
+            audit_log(conn, 'general', 'first request', 'first result')
+            db_path = dbm._main_database_path(conn)
+            head = conn.execute(
+                'SELECT chain_hash FROM audit_logs ORDER BY id DESC LIMIT 1'
+            ).fetchone()[0]
+            marker = _chain_highwater_presence_marker(db_path)
+            conn.close()
+            marker.unlink()
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                conn = init_database()
+            clean = verify_audit_chain(conn)
+            assert clean['ok'] is True, clean
+            assert clean['highwater_trust_on_first_use_events'] == 1, clean
+            assert clean['highwater_trust_on_first_use_binding_valid'] is True, clean
+
+            store = _chain_highwater_store()
+            hw = sqlite3.connect(str(store))
+            hw.execute(
+                "UPDATE chain_highwater_reanchor_event "
+                "SET row_hmac = ? WHERE db_path = ?",
+                ('0' * 64, db_path))
+            _ensure_chain_highwater_reanchor_pending_schema(hw)
+            started = '2026-12-09T00:00:00Z'
+            pending_mac = _chain_highwater_reanchor_pending_hmac(
+                db_path, started, 1, 1, head, True)
+            hw.execute(
+                'INSERT INTO chain_highwater_reanchor_pending '
+                '(db_path, started_at, tip_id, row_count, head, at_startup, '
+                'row_hmac) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (db_path, started, 1, 1, head, 1, pending_mac))
+            hw.commit()
+            hw.close()
+
+            v = verify_audit_chain(conn)
+            assert v['ok'] is True, v
+            assert v['highwater_trust_on_first_use_binding_mismatch'] is True, v
+            assert v['highwater_trust_on_first_use_invalid'] == 1, v
+            assert v['highwater_trust_on_first_use_pending'] == 1, v
+            codes = {a['code'] for a in audit_chain_evidence_advisories(v)}
+            assert {'binding_mismatch', 'event_invalid',
+                    'pending_unfinalized'} <= codes, codes
+            conn.close()
+
+            src_dir = os.path.abspath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..'))
+            main_py = os.path.join(src_dir, 'main.py')
+            env = os.environ.copy()
+            env['GUARDIANAI_DATA_DIR'] = td
+            env['GUARDIANAI_LANG'] = 'en'
+            cp = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'verify'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert cp.returncode == 0, cp.stderr
+            assert 'chain ok:' in cp.stdout, cp.stdout
+            assert 'binding mismatch' in cp.stdout, cp.stdout
+            assert 'unfinished high-water re-anchor finalization' in cp.stdout, cp.stdout
+            assert 'invalid high-water re-anchor event' in cp.stdout, cp.stdout
+            assert 'chain verdict unchanged' in cp.stdout, cp.stdout
+
+            cpj = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'verify', '--json'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert cpj.returncode == 0, cpj.stderr
+            payload = json.loads(cpj.stdout)
+            assert payload['ok'] is True, payload
+            assert payload['highwater_trust_on_first_use_binding_mismatch'] is True, payload
+            assert payload['highwater_trust_on_first_use_pending'] == 1, payload
+            assert 'WARNING' not in cpj.stdout, cpj.stdout
+
+            interactive = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en'],
+                env=env, input='', capture_output=True, text=True, timeout=30)
+            assert interactive.returncode == 0, interactive.stderr
+            assert 'binding mismatch' in interactive.stdout, interactive.stdout
+            assert 'unfinished high-water re-anchor finalization' in interactive.stdout, interactive.stdout
+
+            st = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'status'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert st.returncode == 0, st.stderr
+            assert 'binding mismatch' in st.stdout, st.stdout
+            assert 'unfinished high-water re-anchor finalization' in st.stdout, st.stdout
+
+            dr = subprocess.run(
+                [sys.executable, main_py, '--lang', 'en', 'doctor'],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert dr.returncode == 0, dr.stderr
+            assert 're-anchor evidence warning' in dr.stdout, dr.stdout
+
+            from guardian_ai import webui
+            webui._chain_verify_cache = {'scope': None, 'result': None}
+            conn2 = sqlite3.connect(db_path)
+            class E:
+                llm = None
+            status = webui._status_payload(conn2, E())
+            conn2.close()
+            advisory_codes = {a['code'] for a in
+                              status['chain']['evidence_advisories']}
+            assert {'binding_mismatch', 'event_invalid',
+                    'pending_unfinalized'} <= advisory_codes, status
+            assert status['chain']['ok'] is True, status
+            assert status['chain'][
+                'highwater_trust_on_first_use_binding_mismatch'] is True, status
+            assert 'evidenceWarn' in webui._HTML
+            assert 'evidenceNotes(chain)' in webui._HTML
+            assert 'evidenceNotes(v)' in webui._HTML
+            assert 'c.warnings' in webui._HTML
+
+            from guardian_ai.compliance import doctor_checks
+            conn3 = sqlite3.connect(db_path)
+            checks = doctor_checks(conn3, E())
+            conn3.close()
+            chain_check = next(c for c in checks if c['name'] == 'chain tip')
+            assert chain_check['ok'] is True, chain_check
+            assert {'binding_mismatch', 'event_invalid',
+                    'pending_unfinalized'} <= {
+                        a['code'] for a in chain_check['warnings']}, chain_check
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "chain_reanchored_id_gap": HEADER + """
 def test():
     import tempfile

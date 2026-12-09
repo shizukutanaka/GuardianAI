@@ -1800,6 +1800,39 @@ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
         conn, require_highwater_anchor=True)
 
 
+def audit_chain_evidence_advisories(verify_result: dict) -> list:
+    """Additive forensic-evidence warnings in a verify result.
+
+    These are presentation inputs only: none of them participates in the
+    chain verdict, and a valid legacy/unbound store therefore produces no
+    advisory merely because binding columns are absent.
+    """
+    if not isinstance(verify_result, dict):
+        return []
+    advisories = []
+    if verify_result.get(
+            "highwater_trust_on_first_use_binding_mismatch"):
+        advisories.append({"code": "binding_mismatch"})
+    pending = verify_result.get(
+        "highwater_trust_on_first_use_pending") or 0
+    if pending:
+        advisories.append({"code": "pending_unfinalized",
+                           "count": pending})
+    pending_invalid = verify_result.get(
+        "highwater_trust_on_first_use_pending_invalid") or 0
+    if pending_invalid:
+        advisories.append({"code": "pending_invalid",
+                           "count": pending_invalid})
+    invalid = verify_result.get(
+        "highwater_trust_on_first_use_invalid") or 0
+    if invalid:
+        advisories.append({"code": "event_invalid",
+                           "count": invalid})
+    if verify_result.get("highwater_trust_on_first_use_unreadable"):
+        advisories.append({"code": "evidence_unreadable"})
+    return advisories
+
+
 def verify_backup_chain(backup_conn: sqlite3.Connection,
                         live_conn: sqlite3.Connection) -> dict:
     """Verify a backup's integrity and its currency against the live chain.
@@ -2157,4 +2190,5 @@ def backup_database(conn: sqlite3.Connection, out_dir: str = None) -> str:
 
 __all__ = ["init_database", "audit_log", "record_tasks", "export_audit",
            "backup_database", "verify_audit_chain", "verify_backup_chain",
-           "verify_export_entries", "DB_PATH"]
+           "verify_export_entries", "audit_chain_evidence_advisories",
+           "DB_PATH"]

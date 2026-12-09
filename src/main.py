@@ -9,7 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from guardian_ai.compliance import audit_integrity, redact
 from guardian_ai.db import (init_database, audit_log, export_audit,
                             backup_database, record_tasks, verify_audit_chain,
-                            verify_backup_chain)
+                            verify_backup_chain,
+                            audit_chain_evidence_advisories)
 from guardian_ai.executor import Executor
 from guardian_ai.router import Router
 
@@ -64,6 +65,25 @@ _CLI_STR["en"].update({
                     "tampered",
     "warn_forged": "WARNING: {n} forged work-record row(s) - "
                    "invalid signature",
+    "warn_hw_binding_mismatch": "WARNING: high-water re-anchor evidence "
+                                "binding mismatch - evidence rows may have "
+                                "been deleted, reordered, or truncated; "
+                                "chain verdict unchanged",
+    "warn_hw_pending_unfinalized": "WARNING: {n} unfinished high-water "
+                                   "re-anchor finalization record(s) - "
+                                   "a crash or write failure may have "
+                                   "interrupted completion; chain verdict "
+                                   "unchanged",
+    "warn_hw_pending_invalid": "WARNING: {n} invalid high-water re-anchor "
+                               "pending record(s) - forensic evidence may "
+                               "have been tampered with; chain verdict "
+                               "unchanged",
+    "warn_hw_event_invalid": "WARNING: {n} invalid high-water re-anchor "
+                             "event(s) - forensic evidence may have been "
+                             "tampered with; chain verdict unchanged",
+    "warn_hw_evidence_unreadable": "WARNING: high-water re-anchor "
+                                   "evidence is unreadable; chain verdict "
+                                   "unchanged",
     "no_tasks": "no tasks",
     "no_forged": "no forged work-record rows",
     "showing": "(showing {shown} of {total})",
@@ -89,6 +109,21 @@ _CLI_STR["ja"].update({
     "warn_history": "警告: 監査チェーンが破損 - エントリは改竄された"
                     "可能性があります",
     "warn_forged": "警告: {n} 件の偽造作業記録 - 署名が無効です",
+    "warn_hw_binding_mismatch": "警告: high-water 再アンカー証跡の binding "
+                                "が不一致 - 証跡行が削除・並び替え・切り詰め"
+                                "られた可能性があります (チェーン合否は不変)",
+    "warn_hw_pending_unfinalized": "警告: high-water 再アンカー確定が {n} 件"
+                                   "未完 - crash または書込み失敗で完了前に"
+                                   "中断された可能性があります "
+                                   "(チェーン合否は不変)",
+    "warn_hw_pending_invalid": "警告: {n} 件の high-water 再アンカー pending "
+                               "記録が無効 - フォレンジック証跡が改竄された"
+                               "可能性があります (チェーン合否は不変)",
+    "warn_hw_event_invalid": "警告: {n} 件の high-water 再アンカー event が"
+                             "無効 - フォレンジック証跡が改竄された可能性が"
+                             "あります (チェーン合否は不変)",
+    "warn_hw_evidence_unreadable": "警告: high-water 再アンカー証跡を読め"
+                                   "ません (チェーン合否は不変)",
     "no_tasks": "作業なし",
     "no_forged": "偽造作業記録行はありません",
     "showing": "({shown} / {total} 件を表示)",
@@ -113,6 +148,17 @@ def _lang_hint() -> str:
     """Display helpers run outside main()'s scope - re-detect the
     locale from env/argv/OS the same way main() did."""
     return _cli_lang(sys.argv[1:])
+
+
+def _evidence_warning_lines(verify_result: dict, lang: str) -> list:
+    keys = {"binding_mismatch": "warn_hw_binding_mismatch",
+            "pending_unfinalized": "warn_hw_pending_unfinalized",
+            "pending_invalid": "warn_hw_pending_invalid",
+            "event_invalid": "warn_hw_event_invalid",
+            "evidence_unreadable": "warn_hw_evidence_unreadable"}
+    return [_t(lang, keys[a["code"]], n=a.get("count"))
+            for a in audit_chain_evidence_advisories(verify_result)
+            if a.get("code") in keys]
 
 
 _CLI_STR["en"]["help"] = """Commands:
@@ -295,6 +341,8 @@ def show_status(conn, executor) -> None:
     chain_str = "ok" if chain.get("ok") else f"BROKEN at #{chain.get('broken_at')}" if chain else "n/a"
     print(f"audit_logs: {audit.get('audit_entries', '?')} entries, "
           f"integrity={audit.get('quick_check', audit.get('reason'))}, chain={chain_str}")
+    for line in _evidence_warning_lines(chain, _lang_hint()):
+        print(line)
     print(f"agents: {agents}")
     print("task_queue:", ", ".join(f"{s}={n}" for s, n in queued) or "empty")
     # Observability means seeing WHAT was blocked/failed, not just how
@@ -403,8 +451,9 @@ def main() -> None:
             print(_t(lang, "abort_write"))
             conn.close()
             return
-
     if not one_shot:
+        for line in _evidence_warning_lines(chain, lang):
+            print(line)
         print(_CLI_STR[lang]["banner"])
     fed = iter([one_shot]) if one_shot else None
     try:
@@ -827,6 +876,9 @@ def main() -> None:
                     at = (f" at #{v['broken_at']}"
                           if v.get("broken_at") is not None else "")
                     print(f"chain BROKEN{at}: {v.get('reason','')}")
+                if not json_out:
+                    for line in _evidence_warning_lines(v, lang):
+                        print(line)
                 continue
             if cmd == "export --json":
                 # machine-readable export path for automation - same

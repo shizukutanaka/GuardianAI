@@ -15,7 +15,8 @@ import sqlite3
 from typing import Any, Dict, List
 
 from guardian_ai.db import DB_PATH as _DB_PATH
-from guardian_ai.db import verify_audit_chain
+from guardian_ai.db import (verify_audit_chain,
+                            audit_chain_evidence_advisories)
 
 # Patterns that suggest secrets or regulated identifiers in free text.
 _SENSITIVE_PATTERNS = [
@@ -154,8 +155,17 @@ def doctor_checks(conn, executor) -> List[Dict[str, Any]]:
         _app("database", False, str(e))
     try:
         qc = audit_integrity()
-        _app("chain tip", bool(qc.get("ok")),
-             "ok" if qc.get("ok") else qc.get("reason", "broken"))
+        chain_ok = bool(qc.get("ok"))
+        detail = "ok" if chain_ok else qc.get("reason", "broken")
+        advisories = audit_chain_evidence_advisories(
+            (qc.get("chain") or {}))
+        if chain_ok and advisories:
+            detail += ("; re-anchor evidence warning: " + ", ".join(
+                a["code"] + (f"({a['count']})" if a.get("count") else "")
+                for a in advisories))
+        _app("chain tip", chain_ok, detail)
+        if chain_ok and advisories:
+            checks[-1]["warnings"] = advisories
     except Exception as e:
         _app("chain tip", False, str(e))
     try:

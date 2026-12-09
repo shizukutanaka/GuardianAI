@@ -26,7 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from guardian_ai.compliance import redact
 from guardian_ai.db import (init_database, audit_log, export_audit,
-                            backup_database, record_tasks, verify_audit_chain)
+                            backup_database, record_tasks, verify_audit_chain,
+                            audit_chain_evidence_advisories)
 from guardian_ai.executor import Executor
 from guardian_ai.router import Router
 
@@ -410,7 +411,13 @@ const STR={
      actReport:'問題を報告',actBackup:'バックアップ',
      backedUp:'バックアップしました',
      backupBroken:'警告: 監査チェーンが破損 - このバックアップは侵害データを含みます',
-     backupFailed:'バックアップに失敗しました'},
+     backupFailed:'バックアップに失敗しました',
+     evidenceWarn:'再アンカー証跡警告',
+     evBinding:'high-water 再アンカー証跡の binding が不一致 - 証跡行が削除・並び替え・切り詰められた可能性があります (合否は不変)',
+     evPending:'{n} 件の再アンカー確定が未完 - crash または書込み失敗の可能性があります (合否は不変)',
+     evPendingInvalid:'{n} 件の再アンカー pending 記録が無効 - 証跡改竄の可能性があります (合否は不変)',
+     evEventInvalid:'{n} 件の再アンカー event が無効 - 証跡改竄の可能性があります (合否は不変)',
+     evUnreadable:'再アンカー証跡を読めません (合否は不変)'},
  en:{what:'What should we process?',ph:'e.g. check the log: server failure ERROR 10.0.0.1',
      run:'Run',running:'Running…',
      hint:'Enter to send · classify → plan → deterministic execute → audit (100% local)',
@@ -460,7 +467,13 @@ const STR={
      actReport:'Report issue',actBackup:'Backup',
      backedUp:'backup written',
      backupBroken:'WARNING: audit chain is broken - this backup captures compromised data',
-     backupFailed:'backup failed'}};
+     backupFailed:'backup failed',
+     evidenceWarn:'re-anchor evidence warning',
+     evBinding:'high-water re-anchor evidence binding mismatch - evidence rows may have been deleted, reordered, or truncated (verdict unchanged)',
+     evPending:'{n} unfinished re-anchor finalization record(s) - a crash or write failure may have interrupted completion (verdict unchanged)',
+     evPendingInvalid:'{n} invalid re-anchor pending record(s) - forensic evidence may have been tampered with (verdict unchanged)',
+     evEventInvalid:'{n} invalid re-anchor event(s) - forensic evidence may have been tampered with (verdict unchanged)',
+     evUnreadable:'re-anchor evidence is unreadable (verdict unchanged)'}};
 const _Q=new URLSearchParams(location.search);
 const _LANG=_Q.get('lang')||sessionStorage.getItem('sl')||
   (navigator.language||'').slice(0,2);
@@ -498,6 +511,18 @@ function toast(msg,cause){
   clearTimeout(toastT);
   toastT=setTimeout(()=>$('toast').classList.remove('show'),5000);
 }
+function evidenceNotes(v){
+  const out=[];
+  if(v.highwater_trust_on_first_use_binding_mismatch)out.push(t('evBinding'));
+  const pending=v.highwater_trust_on_first_use_pending||0;
+  if(pending)out.push(tf('evPending',{n:pending}));
+  const pendingInvalid=v.highwater_trust_on_first_use_pending_invalid||0;
+  if(pendingInvalid)out.push(tf('evPendingInvalid',{n:pendingInvalid}));
+  const invalid=v.highwater_trust_on_first_use_invalid||0;
+  if(invalid)out.push(tf('evEventInvalid',{n:invalid}));
+  if(v.highwater_trust_on_first_use_unreadable)out.push(t('evUnreadable'));
+  return out;
+}
 /* ---------- health: 3 ambient indicators, no noise ---------- */
 async function refresh(){
   try{
@@ -510,6 +535,9 @@ async function refresh(){
         chain.ok?t('tipOk'):t('tipBroken')}</span>`+
       (chain.forged_tasks?`<span class="dot bad"><i></i>${
         chain.forged_tasks} ${t('forged')}</span>`:'')+
+      (evidenceNotes(chain).length?`<span class="dot warn" title="${
+        esc(evidenceNotes(chain).join('; '))}"><i></i>${
+        t('evidenceWarn')}</span>`:'')+
       `<span class="dot ${s.kms_ok===false?'bad':'ok'}"><i></i>${
         s.kms_ok===false?t('keyMissing'):t('keyOk')}</span>`+
       `<span class="dot ${(s.license||{}).valid?'ok':''}"><i></i>${
@@ -638,11 +666,12 @@ async function doVerify(){
     // forged tasks / missing chain_state have broken_at=null - '#null'
     // would be a wrong display, so the reason alone carries those.
     const legacyMeta=v.metadata_unauthenticated_rows||0;
+    const baseCause=v.ok?(legacyMeta?tf('metaPartial',{n:legacyMeta}):t('metaOk'))
+                         :v.reason||'';
     toast(v.ok?tf('chainOk',{n:v.entries})
              :tf('chainBroken',
                  {at:v.broken_at!=null?' at #'+v.broken_at:''}),
-          v.ok?(legacyMeta?tf('metaPartial',{n:legacyMeta}):t('metaOk'))
-               :v.reason||'');
+          [baseCause,...evidenceNotes(v)].filter(Boolean).join('; '));
   }catch(e){toast(t('verifyFailed'),e.message)}
 }
 async function doUpdate(){
@@ -663,10 +692,16 @@ async function doDoctor(){
   try{
     const r=await J('/api/doctor');
     const bad=(r.checks||[]).filter(c=>!c.ok);
-    toast(t('actDoctor'),
-      r.all_ok?t('doctorOk')
-        :tf('doctorFail',{n:bad.length})+' - '+
-         bad.map(c=>`${c.name}: ${c.detail}`).join('; '));
+    const warningKeys={binding_mismatch:'evBinding',
+      pending_unfinalized:'evPending',pending_invalid:'evPendingInvalid',
+      event_invalid:'evEventInvalid',evidence_unreadable:'evUnreadable'};
+    const warnings=(r.checks||[]).flatMap(c=>(c.warnings||[]).map(a=>{
+      const key=warningKeys[a.code];
+      return key?tf(key,{n:a.count}):a.code;}));
+    const base=r.all_ok?t('doctorOk')
+      :tf('doctorFail',{n:bad.length})+' - '+
+       bad.map(c=>`${c.name}: ${c.detail}`).join('; ');
+    toast(t('actDoctor'),[base,...warnings].filter(Boolean).join('; '));
   }catch(e){toast(t('doctorFailed'),e.message)}
 }
 function doReport(){
@@ -794,7 +829,16 @@ def _status_payload(conn, executor):
                      else "tip/state mismatch - run verify") +
                   ("" if full_ok else "; full verification failed") +
                   (f"; {forged} forged work-record row(s)"
-                   if forged else "")}
+                   if forged else ""),
+             "evidence_advisories": audit_chain_evidence_advisories(full)}
+    for key in (
+            "highwater_trust_on_first_use_binding_mismatch",
+            "highwater_trust_on_first_use_pending",
+            "highwater_trust_on_first_use_pending_invalid",
+            "highwater_trust_on_first_use_invalid",
+            "highwater_trust_on_first_use_unreadable"):
+        if key in full:
+            chain[key] = full[key]
     ollama = executor.llm
     # license state belongs in the ambient health - a commercial product
     # shows its own entitlement, not just on a forgotten CLI command.
