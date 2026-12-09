@@ -240,7 +240,8 @@ def init_database(db_path: str = DB_PATH) -> sqlite3.Connection:
     if tip and tip[1]:
         row_count = conn.execute(
             "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
-        if not _record_chain_highwater(conn, tip[0], row_count, tip[1]):
+        if not _record_chain_highwater(conn, tip[0], row_count, tip[1],
+                                       at_startup=True):
             _warn_chain_highwater_not_recorded()
     _anchor_work_signing_boundaries(conn)
     return conn
@@ -937,8 +938,24 @@ def _warn_chain_highwater_not_recorded() -> None:
         RuntimeWarning, stacklevel=2)
 
 
+def _warn_chain_highwater_reanchored(db_path: str) -> None:
+    from datetime import datetime, timezone
+
+    when = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    warnings.warn(
+        "audit high-water trust-on-first-use anchor write completed at "
+        f"{when}; database: {db_path}; store: {_chain_highwater_store()}; "
+        "presence marker: "
+        f"{_chain_highwater_presence_marker(db_path)}; this may be "
+        "re-anchoring after a failed initial write or removed evidence, or "
+        "a legitimate pre-highwater upgrade; continuity before the anchor "
+        "is not independently proven",
+        RuntimeWarning, stacklevel=2)
+
+
 def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
-                            row_count: int, head: str) -> bool:
+                            row_count: int, head: str, *,
+                            at_startup: bool = False) -> bool:
     db_path = _main_database_path(conn)
     if not db_path:
         return True
@@ -963,6 +980,11 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
         existing = _read_chain_highwater_row(hw, db_path)
         if not existing and marker_obstruction:
             return False
+        trust_on_first_use = (
+            (not existing
+             and (at_startup or tip_id != 1 or row_count != 1))
+            or (existing and not marker_obstruction))
+        completed_missing_evidence = False
         write_v2 = True
         if existing:
             old_tip, old_count, old_head, old_mac, old_version = existing
@@ -980,6 +1002,7 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                 return False
             if not _record_chain_highwater_presence(db_path):
                 return False
+            completed_missing_evidence = not marker_obstruction
             write_v2 = False
             if tip_id > old_tip:
                 anchor = conn.execute(
@@ -992,6 +1015,8 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
                   and head == old_head and old_version == 1):
                 write_v2 = True
         if not write_v2:
+            if trust_on_first_use and completed_missing_evidence:
+                _warn_chain_highwater_reanchored(db_path)
             return True
         mac = _chain_highwater_hmac(db_path, tip_id, row_count, head)
         cursor = hw.execute(
@@ -1012,8 +1037,11 @@ def _record_chain_highwater(conn: sqlite3.Connection, tip_id: int,
             _record_chain_highwater_v2_activation()
             if not _record_chain_highwater_presence(db_path):
                 return False
+            completed_missing_evidence = True
         if os.name != "nt":
             os.chmod(store, 0o600)
+        if trust_on_first_use and completed_missing_evidence:
+            _warn_chain_highwater_reanchored(db_path)
         return True
     except Exception:
         return False

@@ -2965,6 +2965,128 @@ def test():
         else:
             os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
 """ + FOOTER,
+
+    "chain_highwater_reanchor_visible": HEADER + """
+def test():
+    import tempfile, warnings
+    from pathlib import Path
+    from unittest import mock
+    import guardian_ai.db as dbm
+    from guardian_ai.db import (init_database, audit_log, verify_audit_chain,
+                                _chain_highwater_store,
+                                _chain_highwater_presence_marker)
+
+    def store_failure_patch(store):
+        real_connect = dbm.sqlite3.connect
+
+        def failing_connect(target, *args, **kwargs):
+            if str(target) == str(store):
+                raise dbm.sqlite3.OperationalError(
+                    'simulated transient store write failure')
+            return real_connect(target, *args, **kwargs)
+
+        return mock.patch.object(dbm.sqlite3, 'connect', failing_connect)
+
+    def reanchors(caught):
+        return [str(w.message) for w in caught
+                if 'trust-on-first-use anchor write' in str(w.message)]
+
+    def assert_reanchor_message(caught, path):
+        messages = reanchors(caught)
+        assert len(messages) == 1, messages
+        message = messages[0]
+        assert 'anchor write completed at' in message
+        assert str(_chain_highwater_store()) in message
+        assert str(_chain_highwater_presence_marker(path)) in message
+        assert 'continuity before the anchor' in message
+
+    saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'store-reanchor.db')
+                conn = init_database(path)
+                store = _chain_highwater_store()
+                with warnings.catch_warnings(record=True) as first:
+                    warnings.simplefilter('always')
+                    with store_failure_patch(store):
+                        audit_log(conn, 'general', 'probe', 'result')
+                assert not reanchors(first)
+                assert any('missing or could not be updated' in str(w.message)
+                           for w in first), first
+                assert verify_audit_chain(conn)['ok'] is False
+                conn.close()
+
+                with warnings.catch_warnings(record=True) as recovered:
+                    warnings.simplefilter('always')
+                    conn = init_database(path)
+                assert_reanchor_message(recovered, path)
+                assert verify_audit_chain(conn)['ok'] is True
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'marker-reanchor.db')
+                conn = init_database(path)
+                marker = _chain_highwater_presence_marker(path)
+                real_write_text = Path.write_text
+
+                def failing_write_text(self, *args, **kwargs):
+                    if self == marker:
+                        raise OSError('simulated presence-marker write failure')
+                    return real_write_text(self, *args, **kwargs)
+
+                with warnings.catch_warnings(record=True) as first:
+                    warnings.simplefilter('always')
+                    with mock.patch.object(Path, 'write_text', failing_write_text):
+                        audit_log(conn, 'general', 'probe', 'result')
+                assert not reanchors(first)
+                assert verify_audit_chain(conn)['ok'] is False
+                conn.close()
+
+                with warnings.catch_warnings(record=True) as recovered:
+                    warnings.simplefilter('always')
+                    conn = init_database(path)
+                assert_reanchor_message(recovered, path)
+                assert verify_audit_chain(conn)['ok'] is True
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, 'append-reanchor.db')
+                conn = init_database(path)
+                store = _chain_highwater_store()
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter('always')
+                    with store_failure_patch(store):
+                        audit_log(conn, 'general', 'first', 'row')
+                with warnings.catch_warnings(record=True) as recovered:
+                    warnings.simplefilter('always')
+                    audit_log(conn, 'general', 'second', 'row')
+                assert_reanchor_message(recovered, path)
+                assert verify_audit_chain(conn)['ok'] is True
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as keydir:
+            os.environ['GUARDIANAI_DATA_DIR'] = keydir
+            with tempfile.TemporaryDirectory() as td:
+                conn = init_database(os.path.join(td, 'fresh.db'))
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    audit_log(conn, 'general', 'first', 'row')
+                assert reanchors(caught) == [], caught
+                assert verify_audit_chain(conn)['ok'] is True
+                conn.close()
+    finally:
+        if saved_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+""" + FOOTER,
+
     "chain_reanchored_id_gap": HEADER + """
 def test():
     import tempfile
