@@ -1336,6 +1336,26 @@ def test():
                 assert 'live_anchor_trust_on_first_use' not in v, v
                 assert 'backup_entries' not in v, v
 
+                # /api/status is the other verification-shaped
+                # surface: its chain is the LIVE chain's tip + full
+                # verification with the same evidence advisories.
+                # It too must stay free of any backup verdict - the
+                # ambient badge must not pronounce the imported
+                # backup 'current' either.
+                st, s = call('/api/status')
+                assert st == 200, st
+                chain = s.get('chain') or {}
+                assert chain.get('ok') is True, chain
+                codes = [a.get('code') for a in
+                         chain.get('evidence_advisories') or []]
+                assert 'live_anchor_trust_on_first_use' not in codes, \\
+                    codes
+                status_blob = json.dumps(s)
+                assert 'backup_status' not in status_blob, status_blob
+                assert 'live_anchor_trust_on_first_use' not in \\
+                    status_blob, status_blob
+                assert 'backup_entries' not in status_blob, status_blob
+
                 # /api/backup only creates a snapshot of the live DB:
                 # the path plus whether the LIVE chain was broken at
                 # snapshot time - never a verdict about a backup file.
