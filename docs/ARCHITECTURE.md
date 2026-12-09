@@ -381,7 +381,9 @@ presentation surfaces (CLI / web UI / MCP)
   backup-verify or restore surface: /api/verify returns the
   live chain's own verify result (a trust-on-first-use adoption
   is visible in it, and the same evidence advisories are
-  shown), and its backup action only creates a snapshot,
+  shown), /api/status's chain is the same live chain's tip +
+  full verification with the same advisories, and its backup
+  action only creates a snapshot,
   reporting the path and whether the LIVE chain was broken at
   snapshot time - never a verdict about a backup file. The MCP
   server is the same: its audit_integrity tool takes no path
