@@ -46,6 +46,11 @@ All notable changes to GuardianAI. Format follows
   machine (`live_anchor_trust_on_first_use`, plus a CLI warning) -
   a 'current' match proves equality with that chain, not the
   chain's continuity before its local anchor.
+- The web UI's verification boundary is pinned by test: it renders
+  only the live chain's verify result (with the same evidence
+  advisories as the CLI) and has no backup-verify or restore
+  surface, so the `verify <file>` trust-on-first-use disclosure
+  has no web-UI counterpart to miss.
 
 ## [1.0.0-rc1] - 2026-11
 
