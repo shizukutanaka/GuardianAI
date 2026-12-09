@@ -2264,6 +2264,12 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
     flags an intentional cap (limit set).
 
     Requires the `cryptography` package. Returns the .enc file path.
+
+    Evidence scope (docs/ARCHITECTURE.md, "Forensic evidence scope"):
+    the payload carries the entries, the work record and the signed
+    chain_state head - that head is the export's own portable anchor.
+    The machine-local high-water store and re-anchor events are NOT
+    exported; they stay in .shield_keys by design.
     """
     import json
     from datetime import datetime
@@ -2354,6 +2360,14 @@ def backup_database(conn: sqlite3.Connection, out_dir: str = None) -> str:
 
     Same-second backups never overwrite each other: audit-..._2.db,
     audit-..._3.db, ... . The audit-*.db rotation keeps the latest 10.
+
+    Evidence scope (docs/ARCHITECTURE.md, "Forensic evidence scope"):
+    the snapshot carries the main DB only. The machine-local rollback
+    evidence (the .shield_keys high-water store, its signing key and
+    the presence markers) is deliberately NOT included - backups are
+    rotated plaintext files, so embedding signing-key material would
+    spread it across copies, and a copied-back store could overwrite
+    newer live evidence with older evidence.
     """
     from datetime import datetime
     from pathlib import Path

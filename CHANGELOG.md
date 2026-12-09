@@ -28,6 +28,15 @@ All notable changes to GuardianAI. Format follows
   parameter), `list_agents`. The Executor, file paths, config
   writes and the update check are deliberately not reachable
   through MCP.
+- Forensic evidence scope for backup / export / restore, fixed as a
+  spec (docs/ARCHITECTURE.md, "Forensic evidence scope") and pinned
+  by tests: backups carry the main DB only and exports carry the
+  entries plus the signed chain_state head - the machine-local
+  high-water store, its signing key and the presence markers never
+  leave `.shield_keys`. A backup restored on a new machine or path
+  imports no evidence; the chain is adopted trust-on-first-use with
+  a signed re-anchor event and a warning, and a backup alone does
+  not prove cross-machine continuity.
 
 ## [1.0.0-rc1] - 2026-11
 
