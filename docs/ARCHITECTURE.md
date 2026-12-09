@@ -304,6 +304,54 @@ Token:       web UI token generated per-server-run, delivered
              (ui_url.txt holds the token but that's local)
 ```
 
+## Forensic evidence scope (backup / export / restore)
+
+The rollback evidence - the high-water anchor, the re-anchor events,
+the presence markers and the binding-activation records - lives in
+one machine-local store: `.shield_keys/audit_chain_highwater.db`,
+signed by `.shield_keys/audit_chain_highwater.key`, with anchor rows
+keyed by the main DB's absolute path. What each transfer operation
+does with that evidence is fixed:
+
+```
+backup (VACUUM INTO snapshot)
+  Carries the main DB only: audit entries, chain_state, the work
+  record. It deliberately does NOT carry the high-water store, its
+  signing key, the presence markers, or any other KMS key material.
+  Backups are rotated plaintext files (0o600): embedding signing
+  keys would spread them across up to 10 copies, and a copied-back
+  store could overwrite newer live evidence with older evidence.
+
+export (.enc)
+  Carries the audit entries, the work record, and the signed
+  chain_state head at export time. That signed head is the export's
+  own portable anchor - a later rollback of the live DB is
+  detectable against it (verify_export_entries). The high-water
+  store and the re-anchor events are NOT exported: they are
+  machine-local by design, and the .enc itself only decrypts with
+  this machine's KMS key.
+
+restore (manual file copy - no command, by design)
+  Same machine, same DB path: the live high-water evidence keeps
+  applying. Restoring an older backup verifies as a rollback
+  (rollback_detected); restoring the current backup verifies clean.
+  The anchor is monotone - a restore never lowers it.
+  New machine or new DB path: no evidence is imported with the
+  file. The restored chain is adopted trust-on-first-use at the
+  next anchor write (startup or first append): a signed re-anchor
+  event is recorded in the new machine's store, a RuntimeWarning
+  is emitted, and the event honestly records that continuity
+  before the anchor is not independently proven. Until that
+  adoption, verify fails closed (highwater_missing) instead of
+  passing silently.
+  Consequence: a backup file alone cannot prove it is not a
+  rolled-back state of a longer chain from another machine.
+  Cross-machine continuity is established only by comparing
+  signed heads - `verify <file>` against a live chain, or an
+  export's signed chain_state - never by transplanting the
+  high-water store or its key.
+```
+
 ## Key design decisions
 
 ```
