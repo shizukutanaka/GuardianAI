@@ -2459,6 +2459,130 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "decrypt_nondict_payload": HEADER + """
+import json, subprocess, tempfile, threading, urllib.error, urllib.request
+def test():
+    names = ('GUARDIANAI_KEY_SHIELDAI', 'SHIELDAI_KEY_SHIELDAI',
+             'GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    srv = None
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            data_home = os.path.join(root, 'data')
+            os.makedirs(data_home)
+            os.environ['GUARDIANAI_DATA_DIR'] = data_home
+            from guardian_ai.encryption import Encryption
+            enc = Encryption()
+
+            def encrypted_file(name, raw):
+                path = os.path.join(root, name + '.enc')
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(enc.encrypt(raw))
+                return path
+
+            probes = {
+                'list': json.dumps([1, 2, 3]),
+                'string': json.dumps('payload text'),
+                'number': '123',
+                'null': 'null',
+                'chain_state_string': json.dumps(
+                    {'entries': [], 'chain_state': 'forged'}),
+                'chain_state_number': json.dumps(
+                    {'entries': [], 'chain_state': 7}),
+                'chain_state_bad_sig': json.dumps({
+                    'entries': [],
+                    'chain_state': {'row_count': 0, 'head': '',
+                                    'state_hmac': 'bad'}}),
+            }
+            paths = {name: encrypted_file(name, raw)
+                     for name, raw in probes.items()}
+
+            src_dir = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), '..')
+            main_py = os.path.join(src_dir, 'main.py')
+
+            def cli_decrypt_json(path):
+                cli = subprocess.run(
+                    [sys.executable, main_py, 'decrypt', '--json', path],
+                    capture_output=True, text=True, timeout=30,
+                    env=os.environ.copy())
+                assert cli.returncode == 0, cli.stderr
+                return json.loads(cli.stdout)
+
+            for name in ('list', 'string', 'number', 'null'):
+                payload = cli_decrypt_json(paths[name])
+                assert payload['ok'] is False, (name, payload)
+                assert payload['reason'] == (
+                    'decrypted payload is not an export object'), (
+                    name, payload)
+                assert 'error' not in payload, (name, payload)
+
+            plain = subprocess.run(
+                [sys.executable, main_py, 'decrypt', paths['list']],
+                capture_output=True, text=True, timeout=30,
+                env=os.environ.copy())
+            assert plain.returncode == 0, plain.stderr
+            assert plain.stdout.strip() == probes['list'], plain.stdout
+            assert 'decrypt failed' not in plain.stdout, plain.stdout
+
+            for name in ('chain_state_string', 'chain_state_number',
+                         'chain_state_bad_sig'):
+                payload = cli_decrypt_json(paths[name])
+                assert payload['ok'] is False, (name, payload)
+                assert payload['reason'] == 'anchor signature invalid', (
+                    name, payload)
+                assert 'error' not in payload, (name, payload)
+
+            from http.server import ThreadingHTTPServer
+            import guardian_ai.webui as w
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), w._Handler)
+            srv.token = 'test-tok'
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+
+            def ui_decrypt(path):
+                body = json.dumps({'path': path}).encode()
+                req = urllib.request.Request(
+                    f'http://127.0.0.1:{port}/api/decrypt', data=body,
+                    headers={'Content-Type': 'application/json',
+                             'X-Token': 'test-tok'}, method='POST')
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - localhost test server
+                        return resp.status, json.loads(resp.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            for name in ('list', 'string', 'number', 'null'):
+                status, payload = ui_decrypt(paths[name])
+                assert status == 200, (name, status, payload)
+                assert payload['ok'] is True, (name, payload)
+                assert payload['decrypted'] == probes[name][:2000], (
+                    name, payload)
+                assert payload['reason'] == (
+                    'not an export object - raw payload returned'), (
+                    name, payload)
+                assert 'error' not in payload, (name, payload)
+
+            for name in ('chain_state_string', 'chain_state_number',
+                         'chain_state_bad_sig'):
+                status, payload = ui_decrypt(paths[name])
+                assert status == 200, (name, status, payload)
+                assert payload['ok'] is False, (name, payload)
+                assert payload['reason'] == 'anchor signature invalid', (
+                    name, payload)
+                assert 'error' not in payload, (name, payload)
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "ui_url_perm": HEADER + """
 def test():
     import stat, tempfile

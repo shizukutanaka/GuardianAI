@@ -1170,10 +1170,17 @@ class _Handler(BaseHTTPRequestHandler):
                      "reason": "not JSON - raw payload returned"},
                     ensure_ascii=False))
                 return
+            if not isinstance(data, dict):
+                self._send(200, json.dumps(
+                    {"ok": True, "decrypted": raw[:2000],
+                     "reason": "not an export object - raw payload returned"},
+                    ensure_ascii=False))
+                return
             st = data.get("chain_state")
             out = {"ok": False, "reason": "no chain_state in export"}
-            if st and st.get("state_hmac") == _state_hmac(
-                    st.get("row_count"), st.get("head")):
+            if (isinstance(st, dict)
+                    and st.get("state_hmac") == _state_hmac(
+                        st.get("row_count"), st.get("head"))):
                 entry_verify = verify_export_entries(
                     data.get("entries"), st.get("head"))
                 reaches_head = entry_verify["ok"]
@@ -1195,7 +1202,7 @@ class _Handler(BaseHTTPRequestHandler):
                              **scope,
                              "reason": entry_verify.get(
                                  "reason", "entries do not reach signed head")})
-            elif st:
+            elif "chain_state" in data:
                 out = {"ok": False, "reason": "anchor signature invalid"}
             self._send(200, json.dumps(out, ensure_ascii=False))
         except Exception as e:

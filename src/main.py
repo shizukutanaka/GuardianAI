@@ -1007,10 +1007,26 @@ def main() -> None:
                         continue
                     try:
                         data = _json.loads(raw)
+                    except ValueError:
+                        print(raw)
+                        continue
+                    if not isinstance(data, dict):
+                        if json_out:
+                            print(_json.dumps({
+                                "ok": False,
+                                "reason": "decrypted payload is not an "
+                                          "export object"},
+                                ensure_ascii=False))
+                        else:
+                            print(raw)
+                        continue
+                    try:
                         st = data.get("chain_state")
-                        anchor_ok = bool(st and st.get("state_hmac")
-                                         == _state_hmac(st.get("row_count"),
-                                                        st.get("head")))
+                        anchor_ok = bool(
+                            isinstance(st, dict)
+                            and st.get("state_hmac")
+                            == _state_hmac(st.get("row_count"),
+                                           st.get("head")))
                         entry_verify = {"ok": False}
                         if anchor_ok:
                             entry_verify = verify_export_entries(
@@ -1062,7 +1078,7 @@ def main() -> None:
                                          "row ids/latency not authenticated "
                                          f"in {metadata_unauth} pre-v3 row(s)")
                                 print(f"[verify scope] {scope}")
-                        elif st:
+                        elif "chain_state" in data:
                             print("[anchor INVALID] chain_state signature "
                                   "mismatch - export may be tampered")
                         print(_json.dumps(data, ensure_ascii=False, indent=2))
