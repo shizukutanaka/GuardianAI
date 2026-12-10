@@ -1078,7 +1078,7 @@ def main() -> None:
                                          "row ids/latency not authenticated "
                                          f"in {metadata_unauth} pre-v3 row(s)")
                                 print(f"[verify scope] {scope}")
-                        elif "chain_state" in data:
+                        elif st:
                             print("[anchor INVALID] chain_state signature "
                                   "mismatch - export may be tampered")
                         print(_json.dumps(data, ensure_ascii=False, indent=2))

@@ -1202,7 +1202,7 @@ class _Handler(BaseHTTPRequestHandler):
                              **scope,
                              "reason": entry_verify.get(
                                  "reason", "entries do not reach signed head")})
-            elif "chain_state" in data:
+            elif st:
                 out = {"ok": False, "reason": "anchor signature invalid"}
             self._send(200, json.dumps(out, ensure_ascii=False))
         except Exception as e:
