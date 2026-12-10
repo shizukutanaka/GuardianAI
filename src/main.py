@@ -1007,10 +1007,26 @@ def main() -> None:
                         continue
                     try:
                         data = _json.loads(raw)
+                    except ValueError:
+                        print(raw)
+                        continue
+                    if not isinstance(data, dict):
+                        if json_out:
+                            print(_json.dumps({
+                                "ok": False,
+                                "reason": "decrypted payload is not an "
+                                          "export object"},
+                                ensure_ascii=False))
+                        else:
+                            print(raw)
+                        continue
+                    try:
                         st = data.get("chain_state")
-                        anchor_ok = bool(st and st.get("state_hmac")
-                                         == _state_hmac(st.get("row_count"),
-                                                        st.get("head")))
+                        anchor_ok = bool(
+                            isinstance(st, dict)
+                            and st.get("state_hmac")
+                            == _state_hmac(st.get("row_count"),
+                                           st.get("head")))
                         entry_verify = {"ok": False}
                         if anchor_ok:
                             entry_verify = verify_export_entries(
