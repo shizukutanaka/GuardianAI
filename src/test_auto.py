@@ -1975,18 +1975,22 @@ def test():
     import main
     importlib.reload(main)
 
+    # A corrupt config.json is evidence, not defaults: _write_config
+    # must refuse rather than overwrite it (overwriting would clear the
+    # read_config error that keeps outbound calls fail-closed).
     corrupt = b'{not json'
     cfg_path = os.path.join(td, 'config.json')
     backup_path = os.path.join(td, 'config.json.backup')
     with open(cfg_path, 'wb') as f:
         f.write(corrupt)
-    main._write_config(lang='ja')
-    assert os.path.exists(backup_path)
-    with open(backup_path, 'rb') as f:
+    try:
+        main._write_config(lang='ja')
+        assert False, 'expected ValueError on corrupt config'
+    except ValueError as e:
+        assert 'unreadable' in str(e)
+    with open(cfg_path, 'rb') as f:
         assert f.read() == corrupt
-    with open(cfg_path, encoding='utf-8') as f:
-        cfg = json.load(f)
-    assert cfg['lang'] == 'ja'
+    assert not os.path.exists(backup_path)
 
     # A valid config is merged in place - no backup means no spurious
     # evidence-loss artifact when nothing was corrupt.
@@ -2018,11 +2022,21 @@ def test():
         f.write(b'{not json')
     if os.name != 'nt':
         os.chmod(cfg_path, 0o644)
-    main._write_config(lang='ja')
+    # refused writes leave the corrupt file and its mode untouched
+    try:
+        main._write_config(lang='ja')
+        assert False, 'expected ValueError on corrupt config'
+    except ValueError:
+        pass
+    with open(cfg_path, 'rb') as f:
+        assert f.read() == b'{not json'
+    assert not os.path.exists(backup_path)
     if os.name != 'nt':
-        assert stat.S_IMODE(os.stat(cfg_path).st_mode) == 0o600
-        assert stat.S_IMODE(os.stat(backup_path).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(cfg_path).st_mode) == 0o644
 
+        # a valid file is still written and tightened to 0600
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            f.write('{"lang": "ja"}')
         os.chmod(cfg_path, 0o644)
         main._write_config(lang='en')
         with open(cfg_path, encoding='utf-8') as f:
@@ -2086,6 +2100,44 @@ def test():
             assert p.stdout.startswith('usage:'), p.stdout
             assert json.loads(Path(td, 'config.json').read_text(
                 encoding='utf-8')) == {'no_network': 'on'}
+""" + FOOTER,
+
+    "config_write_fail_closed": HEADER + """
+def test():
+    # Regression: 'config lang ja' used to swallow the read error and
+    # rewrite config.json as {'lang': 'ja'}, erasing the corruption state
+    # that keeps outbound calls fail-closed. Writes must refuse instead.
+    import json, subprocess, sys, tempfile
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    main_py = root / 'src' / 'main.py'
+    for payload in ('{not json', '[]', '{"no_network": []}',
+                    '{"lang": "fr"}'):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td, 'config.json')
+            cfg_path.write_text(payload, encoding='utf-8')
+            before = cfg_path.read_bytes()
+            env = os.environ.copy()
+            env['GUARDIANAI_DATA_DIR'] = td
+            env.pop('GUARDIANAI_NO_NETWORK', None)
+            env.pop('SHIELDAI_NO_NETWORK', None)
+            p = subprocess.run(
+                [sys.executable, str(main_py), 'config', 'lang', 'ja'],
+                cwd=root, env=env, capture_output=True, text=True,
+                timeout=30)
+            assert p.returncode == 0, p.stderr
+            assert 'saved' not in p.stdout, p.stdout
+            assert 'unreadable' in p.stdout, p.stdout
+            assert cfg_path.read_bytes() == before
+            assert not Path(td, 'config.json.backup').exists()
+            # fail-closed must still hold after the refused write
+            p = subprocess.run(
+                [sys.executable, str(main_py), 'update', '--json'],
+                cwd=root, env=env, capture_output=True, text=True,
+                timeout=30)
+            body = json.loads(p.stdout)
+            assert 'config.json' in body.get('error', ''), body
 """ + FOOTER,
 
     "kms": HEADER + """
