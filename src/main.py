@@ -310,32 +310,24 @@ def _cli_lang(argv) -> str:
 
 
 def _write_config(**kv) -> None:
-    """Persist user preferences to data_dir/config.json."""
+    """Persist user preferences to data_dir/config.json.
+
+    Refuses to write when the existing file fails read_config()
+    validation: overwriting it would silently clear the error that keeps
+    outbound calls fail-closed (a lost no_network=on would re-enable the
+    product's only network path). The corrupt bytes are left untouched -
+    `restore`/manual repair is the deliberate recovery path.
+    """
     import json as _json
+    from guardian_ai.config_store import read_config
     from guardian_ai.paths import data_dir
     cfg_path = data_dir() / "config.json"
-    try:
-        cfg = _json.loads(cfg_path.read_text("utf-8"))
-        if not isinstance(cfg, dict):
-            raise ValueError("config.json is not a JSON object")
-    except Exception:
-        cfg = {}
-        # A corrupt config may still contain the user's settings in
-        # recoverable form and is evidence of disk/tamper damage - keep
-        # one raw copy before replacing it. Best effort only: a failed
-        # backup must not block the preference write itself.
-        try:
-            if cfg_path.exists():
-                import shutil
-                backup_path = cfg_path.parent / "config.json.backup"
-                shutil.copyfile(cfg_path, backup_path)
-                if os.name != "nt":
-                    try:
-                        os.chmod(backup_path, 0o600)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+    state = read_config()
+    if state["error"]:
+        raise ValueError(
+            f"config.json is unreadable: {state['error']} - "
+            "refusing to overwrite (fix or remove it manually)")
+    cfg = state["data"]
     cfg.update(kv)
     cfg_path.write_text(
         _json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
@@ -790,8 +782,12 @@ def main() -> None:
                                 "no_network": ("on", "off")}
                 if (len(parts) == 3 and parts[1] in valid_values
                         and parts[2] in valid_values[parts[1]]):
-                    _write_config(**{parts[1]: parts[2]})
-                    print(f"saved {parts[1]}={parts[2]} to config.json")
+                    try:
+                        _write_config(**{parts[1]: parts[2]})
+                    except ValueError as e:
+                        print(e)
+                    else:
+                        print(f"saved {parts[1]}={parts[2]} to config.json")
                 else:
                     print("usage: config lang <ja|en> | "
                           "config no_network <on|off>")
