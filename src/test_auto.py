@@ -2475,7 +2475,7 @@ def test():
 """ + FOOTER,
 
     "webui": HEADER + """
-import json, tempfile, threading, urllib.request, os
+import json, http.client, tempfile, threading, urllib.request, os
 def test():
     # env before imports so DB_PATH resolves to the temp dir
     td = tempfile.mkdtemp()
@@ -2507,17 +2507,45 @@ def test():
     except urllib.error.HTTPError as e:
         assert e.code == 401
     from pathlib import Path
-    Path(td, 'config.json').write_text('{not json', encoding='utf-8')
-    upd = urllib.request.Request(
-        base + '/api/update', data=b'', headers={'X-Token': 'test-tok'},
-        method='POST')
+
+    def post_update():
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        c.request('POST', '/api/update', body=b'{}',
+                  headers={'X-Token': 'test-tok',
+                           'Content-Type': 'application/json'})
+        response = c.getresponse()
+        payload = json.loads(response.read())
+        c.close()
+        return response.status, payload
+
+    outbound_calls = []
+    real_urlopen = urllib.request.urlopen
+    def forbidden_outbound(req, timeout=0):
+        outbound_calls.append(req.full_url)
+        raise AssertionError('blocked update must not call outbound')
+    urllib.request.urlopen = forbidden_outbound
     try:
-        urllib.request.urlopen(upd, timeout=10)  # nosec B310 - localhost test server
-        assert False, 'corrupt config must fail closed before outbound update'
-    except urllib.error.HTTPError as e:
-        assert e.code == 403
-        err = json.loads(e.read())
+        Path(td, 'config.json').write_text('{not json', encoding='utf-8')
+        status, err = post_update()
+        assert status == 403, (status, err)
         assert 'config.json' in err['error'], err
+
+        Path(td, 'config.json').write_text(
+            '{"no_network": "on"}', encoding='utf-8')
+        status, err = post_update()
+        assert status == 403, (status, err)
+        assert err['error'] == 'outbound calls disabled (no_network)', err
+
+        Path(td, 'config.json').write_text(
+            '{"no_network": "off"}', encoding='utf-8')
+        os.environ['GUARDIANAI_NO_NETWORK'] = '1'
+        status, err = post_update()
+        assert status == 403, (status, err)
+        assert err['error'] == 'outbound calls disabled (no_network)', err
+        assert outbound_calls == [], outbound_calls
+    finally:
+        os.environ.pop('GUARDIANAI_NO_NETWORK', None)
+        urllib.request.urlopen = real_urlopen
     s = get('/api/status')
     assert 'audit_entries' in s and 'chain' in s
     assert get('/api/verify')['ok'] is True
