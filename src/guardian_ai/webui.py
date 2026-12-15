@@ -408,7 +408,8 @@ const STR={
      actDoctor:'環境診断',doctorOk:'全チェック通過',
      doctorFail:'{n} 件のチェックが失敗',
      doctorFailed:'診断に失敗しました',
-     actReport:'問題を報告',actBackup:'バックアップ',
+     actReport:'問題を報告',reportFailed:'問題報告を開けませんでした',
+     actBackup:'バックアップ',
      backedUp:'バックアップしました',
      backupBroken:'警告: 監査チェーンが破損 - このバックアップは侵害データを含みます',
      backupFailed:'バックアップに失敗しました',
@@ -466,7 +467,8 @@ const STR={
      actDoctor:'Doctor',doctorOk:'all checks passed',
      doctorFail:'{n} check(s) failed',
      doctorFailed:'doctor failed',
-     actReport:'Report issue',actBackup:'Backup',
+     actReport:'Report issue',reportFailed:'could not open issue report',
+     actBackup:'Backup',
      backedUp:'backup written',
      backupBroken:'WARNING: audit chain is broken - this backup captures compromised data',
      backupFailed:'backup failed',
@@ -713,11 +715,16 @@ async function doDoctor(){
     toast(t('actDoctor'),[base,...warnings].filter(Boolean).join('; '));
   }catch(e){toast(t('doctorFailed'),e.message)}
 }
-function doReport(){
-  // parity with the CLI `report` - opt-in, user-invoked: open the
-  // issue form, nothing is auto-sent (the user fills and submits).
-  window.open('https://github.com/shizukutanaka/GuardianAI/issues/new',
-              '_blank','noopener');
+async function doReport(){
+  try{
+    // parity with the CLI `report` - opt-in, user-invoked: open the
+    // issue form, nothing is auto-sent (the user fills and submits).
+    const r=await fetch('/api/report',H({method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:'{}'})).then(r=>r.json());
+    if(r.error)toast(t('actReport'),r.error);
+    else if(r.issue_url)window.open(r.issue_url,'_blank','noopener');
+  }catch(e){toast(t('reportFailed'),e.message)}
 }
 async function doBackup(){
   try{
@@ -1064,6 +1071,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(502, json.dumps(
                     {"error": ("no releases published yet"
                                if "404" in str(e) else str(e))}))
+            return
+        if self.path == "/api/report":
+            from guardian_ai.config_store import outbound_block_reason
+            blocked = outbound_block_reason()
+            if blocked:
+                self._send(403, json.dumps({"error": blocked}))
+                return
+            self._send(200, json.dumps({
+                "issue_url": "https://github.com/shizukutanaka/"
+                             "GuardianAI/issues/new"}))
             return
         if self.path == "/api/backup":
             # same gate as export - warn before archiving a compromised

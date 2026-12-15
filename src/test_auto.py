@@ -2478,6 +2478,8 @@ def test():
 import json, http.client, tempfile, threading, urllib.request, os
 def test():
     # env before imports so DB_PATH resolves to the temp dir
+    os.environ.pop('GUARDIANAI_NO_NETWORK', None)
+    os.environ.pop('SHIELDAI_NO_NETWORK', None)
     td = tempfile.mkdtemp()
     os.environ['GUARDIANAI_DATA_DIR'] = td
     from guardian_ai.webui import serve
@@ -2518,6 +2520,16 @@ def test():
         c.close()
         return response.status, payload
 
+    def post_report():
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        c.request('POST', '/api/report', body=b'{}',
+                  headers={'X-Token': 'test-tok',
+                           'Content-Type': 'application/json'})
+        response = c.getresponse()
+        payload = json.loads(response.read())
+        c.close()
+        return response.status, payload
+
     outbound_calls = []
     real_urlopen = urllib.request.urlopen
     def forbidden_outbound(req, timeout=0):
@@ -2529,12 +2541,20 @@ def test():
         status, err = post_update()
         assert status == 403, (status, err)
         assert 'config.json' in err['error'], err
+        status, err = post_report()
+        assert status == 403, (status, err)
+        assert 'config.json' in err['error'], err
+        assert 'issue_url' not in err, err
 
         Path(td, 'config.json').write_text(
             '{"no_network": "on"}', encoding='utf-8')
         status, err = post_update()
         assert status == 403, (status, err)
         assert err['error'] == 'outbound calls disabled (no_network)', err
+        status, err = post_report()
+        assert status == 403, (status, err)
+        assert err['error'] == 'outbound calls disabled (no_network)', err
+        assert 'issue_url' not in err, err
 
         Path(td, 'config.json').write_text(
             '{"no_network": "off"}', encoding='utf-8')
@@ -2542,10 +2562,25 @@ def test():
         status, err = post_update()
         assert status == 403, (status, err)
         assert err['error'] == 'outbound calls disabled (no_network)', err
+        status, err = post_report()
+        assert status == 403, (status, err)
+        assert err['error'] == 'outbound calls disabled (no_network)', err
+        assert 'issue_url' not in err, err
+
+        os.environ.pop('GUARDIANAI_NO_NETWORK', None)
+        status, report = post_report()
+        assert status == 200, (status, report)
+        assert report == {
+            'issue_url': 'https://github.com/shizukutanaka/'
+                         'GuardianAI/issues/new'}, report
         assert outbound_calls == [], outbound_calls
     finally:
         os.environ.pop('GUARDIANAI_NO_NETWORK', None)
         urllib.request.urlopen = real_urlopen
+    assert "fetch('/api/report'" in w._HTML
+    assert 'window.open(r.issue_url' in w._HTML
+    assert ('https://github.com/shizukutanaka/GuardianAI/issues/new'
+            not in w._HTML)
     s = get('/api/status')
     assert 'audit_entries' in s and 'chain' in s
     assert get('/api/verify')['ok'] is True
