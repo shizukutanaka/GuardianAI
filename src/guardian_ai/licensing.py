@@ -126,11 +126,16 @@ def verify_license(path) -> dict:
     if not isinstance(seats, int) or isinstance(seats, bool):
         return {"valid": False,
                 "reason": f"bad seats field: {seats!r}"}
+    features = lic.get("features", [])
+    if not isinstance(features, list) or any(
+            not isinstance(feature, str) for feature in features):
+        return {"valid": False,
+                "reason": f"bad features field: {features!r}"}
     return {"valid": True, "reason": None,
             "licensee": licensee,
             "seats": seats,
             "expires": expires,
-            "features": lic.get("features", []),
+            "features": features,
             "product": lic.get("product")}
 
 

@@ -140,7 +140,12 @@ def test():
                     'seats': 1, 'expires': None, 'features': []}
             assert licensing.verify_license(write_signed(good))['valid'] is True
             for field, bad_value in (('licensee', None), ('licensee', 123),
-                                     ('seats', None), ('seats', '1')):
+                                     ('seats', None), ('seats', '1'),
+                                     ('features', 'admin'),
+                                     ('features', {'admin': True}),
+                                     ('features', 42),
+                                     ('features', [1, 2]),
+                                     ('features', None)):
                 malformed = dict(good)
                 malformed[field] = bad_value
                 result = licensing.verify_license(
