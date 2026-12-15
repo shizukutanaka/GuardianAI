@@ -179,9 +179,13 @@ def doctor_checks(conn, executor) -> List[Dict[str, Any]]:
     try:
         from guardian_ai.licensing import license_status
         lic = license_status()
-        _app("license", True,
-             ("licensed: " + lic["licensee"])
-             if lic["valid"] else "community")
+        if lic["valid"]:
+            detail = "licensed: " + lic["licensee"]
+        elif (lic.get("reason") or "").startswith("no license file"):
+            detail = "community"
+        else:
+            detail = f"community ({lic.get('reason')})"
+        _app("license", True, detail)
     except Exception as e:
         _app("license", False, str(e))
     # GUARDIANAI_NO_NETWORK env var or config.json's no_network=on both

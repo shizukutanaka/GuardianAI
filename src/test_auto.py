@@ -89,6 +89,23 @@ def test():
             assert result['valid'] is False
             assert isinstance(result['reason'], str) and result['reason']
 
+        directory = Path(td) / 'directory.license'
+        directory.mkdir()
+        result = licensing.verify_license(directory)
+        assert result['valid'] is False
+        assert 'not a regular file' in result['reason']
+        if hasattr(os, 'mkfifo'):
+            fifo = Path(td) / 'fifo.license'
+            os.mkfifo(fifo)
+            result = licensing.verify_license(fifo)
+            assert result['valid'] is False
+            assert 'not a regular file' in result['reason']
+        oversized = Path(td) / 'oversized.license'
+        oversized.write_bytes(b' ' * (1024 * 1024 + 1))
+        result = licensing.verify_license(oversized)
+        assert result['valid'] is False
+        assert 'too large' in result['reason']
+
         priv = Ed25519PrivateKey.generate()
         old = licensing.PUBLIC_KEY_B64
         licensing.PUBLIC_KEY_B64 = base64.b64encode(
@@ -96,6 +113,15 @@ def test():
                 serialization.Encoding.Raw,
                 serialization.PublicFormat.Raw)).decode()
         try:
+            def write_signed(body, name='signed.license'):
+                signed_path = Path(td) / name
+                signed_path.write_text(json.dumps({
+                    'license': body,
+                    'signature': base64.b64encode(
+                        priv.sign(licensing._canonical(body))).decode(),
+                }), encoding='utf-8')
+                return signed_path
+
             body = {'product': 'GuardianAI', 'licensee': 'shape-test',
                     'seats': 1, 'expires': 20200101, 'features': []}
             path.write_text(json.dumps({
@@ -106,6 +132,126 @@ def test():
             result = licensing.verify_license(path)
             assert result['valid'] is False
             assert 'expires' in result['reason']
+
+            # A signed payload with malformed entitlement metadata is not a
+            # valid license: downstream doctor/status rendering must not have
+            # to guess what 'licensed to None' or 'None seat(s)' means.
+            good = {'product': 'GuardianAI', 'licensee': 'shape-test',
+                    'seats': 1, 'expires': None, 'features': []}
+            assert licensing.verify_license(write_signed(good))['valid'] is True
+            for field, bad_value in (('licensee', None), ('licensee', 123),
+                                     ('seats', None), ('seats', '1')):
+                malformed = dict(good)
+                malformed[field] = bad_value
+                result = licensing.verify_license(
+                    write_signed(malformed, 'malformed.license'))
+                assert result['valid'] is False
+                assert field in result['reason']
+
+            # A broken local crypto backend is an environment failure, not
+            # evidence that the customer forged or tampered the file.
+            good_path = write_signed(good, 'good.license')
+            import builtins
+            real_import = builtins.__import__
+            def blocked_import(name, *args, **kwargs):
+                if name.startswith('cryptography'):
+                    raise ImportError('simulated broken cryptography')
+                return real_import(name, *args, **kwargs)
+            builtins.__import__ = blocked_import
+            try:
+                result = licensing.verify_license(good_path)
+            finally:
+                builtins.__import__ = real_import
+            assert result['valid'] is False
+            assert 'verification unavailable' in result['reason']
+            assert 'forged or tampered' not in result['reason']
+
+            # A corrupted embedded vendor key is a build defect, likewise not
+            # evidence about the license file itself.
+            signed_key = licensing.PUBLIC_KEY_B64
+            licensing.PUBLIC_KEY_B64 = base64.b64encode(b'short').decode()
+            try:
+                result = licensing.verify_license(good_path)
+            finally:
+                licensing.PUBLIC_KEY_B64 = signed_key
+            assert result['valid'] is False
+            assert 'vendor public key' in result['reason']
+            assert 'forged or tampered' not in result['reason']
+
+            # A dangling guardianai.license directory entry is a broken
+            # license, not an absent one: it must not fall through to a valid
+            # legacy shieldai.license and silently become licensed.
+            saved_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            try:
+                legacy_body = {'product': 'ShieldAI', 'licensee': 'legacy',
+                               'seats': 1, 'expires': None, 'features': []}
+                legacy = Path(td) / licensing._LEGACY_LICENSE_FILE
+                legacy.write_text(json.dumps({
+                    'license': legacy_body,
+                    'signature': base64.b64encode(
+                        priv.sign(licensing._canonical(legacy_body))).decode(),
+                }), encoding='utf-8')
+                default = Path(td) / licensing.LICENSE_FILE
+                if os.name == 'nt':
+                    # Symlink creation is privilege-dependent on Windows. The
+                    # contract being tested is metadata-present/open-missing,
+                    # so reproduce exactly that metadata state instead.
+                    real_lstat = os.lstat
+                    def dangling_lstat(target, *args, **kwargs):
+                        if Path(target) == default:
+                            return real_lstat(td)
+                        return real_lstat(target, *args, **kwargs)
+                    os.lstat = dangling_lstat
+                    try:
+                        result = licensing.license_status()
+                    finally:
+                        os.lstat = real_lstat
+                else:
+                    os.symlink(str(Path(td) / 'missing-target'), str(default))
+                    result = licensing.license_status()
+                assert result['valid'] is False
+                assert 'cannot read license' in result['reason']
+            finally:
+                if saved_data_dir is None:
+                    os.environ.pop('GUARDIANAI_DATA_DIR', None)
+                else:
+                    os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+
+            # If the data directory itself cannot be resolved, license_status
+            # is still a reportable invalid state, not a raw exception that
+            # takes down the CLI license command.
+            blocker = Path(td) / 'blocker'
+            blocker.write_text('x', encoding='utf-8')
+            os.environ['GUARDIANAI_DATA_DIR'] = str(blocker / 'child')
+            try:
+                result = licensing.license_status()
+            finally:
+                if saved_data_dir is None:
+                    os.environ.pop('GUARDIANAI_DATA_DIR', None)
+                else:
+                    os.environ['GUARDIANAI_DATA_DIR'] = saved_data_dir
+            assert result['valid'] is False
+            assert 'cannot resolve license location' in result['reason']
+
+            # doctor is the diagnostic surface: a corrupt license must not
+            # collapse into the same bare 'community' detail as a machine
+            # that honestly has no license file.
+            import subprocess
+            doctor_data = Path(td) / 'doctor-data'
+            doctor_data.mkdir()
+            (doctor_data / licensing.LICENSE_FILE).write_text(
+                '{not json', encoding='utf-8')
+            env = os.environ.copy()
+            env['GUARDIANAI_DATA_DIR'] = str(doctor_data)
+            root = Path(__file__).resolve().parents[2]
+            cp = subprocess.run(
+                [sys.executable, str(root / 'src' / 'main.py'),
+                 '--lang', 'en', 'doctor'],
+                cwd=root, env=env, capture_output=True, text=True,
+                timeout=30)
+            assert cp.returncode == 0, cp.stderr
+            assert 'cannot read license' in cp.stdout, cp.stdout
         finally:
             licensing.PUBLIC_KEY_B64 = old
 """ + FOOTER,
