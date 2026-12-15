@@ -19,6 +19,8 @@ audit trail), unlicensed use is a compliance problem on their side.
 """
 import base64
 import json
+import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,6 +35,7 @@ PRODUCT = "GuardianAI"
 _ACCEPTED_PRODUCTS = (PRODUCT, "ShieldAI")
 LICENSE_FILE = "guardianai.license"
 _LEGACY_LICENSE_FILE = "shieldai.license"
+_MAX_LICENSE_BYTES = 1024 * 1024
 
 
 def _canonical(payload: dict) -> bytes:
@@ -48,7 +51,20 @@ def verify_license(path) -> dict:
       reportable state, not a crash.
     """
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        file_path = Path(path)
+        info = file_path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return {"valid": False,
+                    "reason": "license file is not a regular file"}
+        if info.st_size > _MAX_LICENSE_BYTES:
+            return {"valid": False,
+                    "reason": f"license file too large ({info.st_size} bytes)"}
+        with file_path.open("rb") as f:
+            raw = f.read(_MAX_LICENSE_BYTES + 1)
+        if len(raw) > _MAX_LICENSE_BYTES:
+            return {"valid": False,
+                    "reason": f"license file too large ({len(raw)} bytes)"}
+        data = json.loads(raw.decode("utf-8"))
     except Exception as e:
         return {"valid": False, "reason": f"cannot read license: {e}"}
     if not isinstance(data, dict):
@@ -66,8 +82,18 @@ def verify_license(path) -> dict:
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 \
             import Ed25519PublicKey
+    except Exception as e:
+        return {"valid": False,
+                "reason": "license verification unavailable: cryptography "
+                          f"backend cannot be loaded ({e})"}
+    try:
         pub = Ed25519PublicKey.from_public_bytes(
             base64.b64decode(PUBLIC_KEY_B64))
+    except Exception as e:
+        return {"valid": False,
+                "reason": "license verification unavailable: embedded "
+                          f"vendor public key is unusable ({e})"}
+    try:
         pub.verify(base64.b64decode(sig_b64), _canonical(lic))
     except Exception:
         return {"valid": False,
@@ -92,24 +118,47 @@ def verify_license(path) -> dict:
         except ValueError:
             return {"valid": False,
                     "reason": f"bad expires field: {expires!r}"}
+    licensee = lic.get("licensee")
+    if not isinstance(licensee, str):
+        return {"valid": False,
+                "reason": f"bad licensee field: {licensee!r}"}
+    seats = lic.get("seats")
+    if not isinstance(seats, int) or isinstance(seats, bool):
+        return {"valid": False,
+                "reason": f"bad seats field: {seats!r}"}
     return {"valid": True, "reason": None,
-            "licensee": lic.get("licensee"),
-            "seats": lic.get("seats"),
+            "licensee": licensee,
+            "seats": seats,
             "expires": expires,
             "features": lic.get("features", []),
             "product": lic.get("product")}
+
+
+def _license_entry_present(path: Path) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def license_status() -> dict:
     """Check the default license location (data_dir/guardianai.license,
     or the pre-rename shieldai.license).
     unlicensed is a reportable state, not an error."""
-    from guardian_ai.paths import data_dir
-    default = data_dir() / LICENSE_FILE
-    legacy = data_dir() / _LEGACY_LICENSE_FILE
-    if not default.exists() and legacy.exists():
+    try:
+        from guardian_ai.paths import data_dir
+        base = data_dir()
+    except Exception as e:
+        return {"valid": False,
+                "reason": f"cannot resolve license location: {e}"}
+    default = base / LICENSE_FILE
+    legacy = base / _LEGACY_LICENSE_FILE
+    if not _license_entry_present(default) and _license_entry_present(legacy):
         default = legacy
-    if not default.exists():
+    if not _license_entry_present(default):
         return {"valid": False,
                 "reason": "no license file "
                           f"({default.name} not found)"}
