@@ -102,8 +102,17 @@ def verify_license(path) -> dict:
         return {"valid": False,
                 "reason": f"license is for "
                           f"'{lic.get('product')}', not {PRODUCT}"}
+    issued = lic.get("issued")
+    if not isinstance(issued, str):
+        return {"valid": False,
+                "reason": f"bad issued field: {issued!r}"}
+    try:
+        datetime.fromisoformat(issued)
+    except ValueError:
+        return {"valid": False,
+                "reason": f"bad issued field: {issued!r}"}
     expires = lic.get("expires")
-    if expires:
+    if expires is not None:
         if not isinstance(expires, str):
             return {"valid": False,
                     "reason": f"bad expires field: {expires!r}"}

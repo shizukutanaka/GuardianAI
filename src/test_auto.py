@@ -123,7 +123,8 @@ def test():
                 return signed_path
 
             body = {'product': 'GuardianAI', 'licensee': 'shape-test',
-                    'seats': 1, 'expires': 20200101, 'features': []}
+                    'seats': 1, 'issued': '2026-01-01T00:00:00+00:00',
+                    'expires': 20200101, 'features': []}
             path.write_text(json.dumps({
                 'license': body,
                 'signature': base64.b64encode(
@@ -137,10 +138,15 @@ def test():
             # valid license: downstream doctor/status rendering must not have
             # to guess what 'licensed to None' or 'None seat(s)' means.
             good = {'product': 'GuardianAI', 'licensee': 'shape-test',
-                    'seats': 1, 'expires': None, 'features': []}
+                    'seats': 1, 'issued': '2026-01-01T00:00:00+00:00',
+                    'expires': None, 'features': []}
             assert licensing.verify_license(write_signed(good))['valid'] is True
             for field, bad_value in (('licensee', None), ('licensee', 123),
                                      ('seats', None), ('seats', '1'),
+                                     ('issued', None), ('issued', 123),
+                                     ('issued', {}), ('issued', 'not-a-date'),
+                                     ('expires', False), ('expires', 0),
+                                     ('expires', ''), ('expires', []),
                                      ('features', 'admin'),
                                      ('features', {'admin': True}),
                                      ('features', 42),
@@ -152,6 +158,12 @@ def test():
                     write_signed(malformed, 'malformed.license'))
                 assert result['valid'] is False
                 assert field in result['reason']
+            missing_issued = dict(good)
+            del missing_issued['issued']
+            result = licensing.verify_license(
+                write_signed(missing_issued, 'missing-issued.license'))
+            assert result['valid'] is False
+            assert 'issued' in result['reason']
 
             # A broken local crypto backend is an environment failure, not
             # evidence that the customer forged or tampered the file.
@@ -190,7 +202,9 @@ def test():
             os.environ['GUARDIANAI_DATA_DIR'] = td
             try:
                 legacy_body = {'product': 'ShieldAI', 'licensee': 'legacy',
-                               'seats': 1, 'expires': None, 'features': []}
+                               'seats': 1,
+                               'issued': '2026-01-01T00:00:00+00:00',
+                               'expires': None, 'features': []}
                 legacy = Path(td) / licensing._LEGACY_LICENSE_FILE
                 legacy.write_text(json.dumps({
                     'license': legacy_body,
@@ -2971,6 +2985,7 @@ def test():
     try:
         def lic(product):
             body = {'product': product, 'licensee': 't', 'seats': 1,
+                    'issued': '2026-01-01T00:00:00+00:00',
                     'expires': None, 'features': []}
             f = Path(tempfile.mkdtemp()) / 'x.license'
             f.write_text(json.dumps({'license': body, 'signature':
