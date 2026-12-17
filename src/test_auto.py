@@ -143,6 +143,7 @@ def test():
             assert licensing.verify_license(write_signed(good))['valid'] is True
             for field, bad_value in (('licensee', None), ('licensee', 123),
                                      ('seats', None), ('seats', '1'),
+                                     ('seats', 0), ('seats', -1),
                                      ('issued', None), ('issued', 123),
                                      ('issued', {}), ('issued', 'not-a-date'),
                                      ('expires', False), ('expires', 0),

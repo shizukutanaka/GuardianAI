@@ -132,7 +132,8 @@ def verify_license(path) -> dict:
         return {"valid": False,
                 "reason": f"bad licensee field: {licensee!r}"}
     seats = lic.get("seats")
-    if not isinstance(seats, int) or isinstance(seats, bool):
+    if (not isinstance(seats, int) or isinstance(seats, bool)
+            or seats <= 0):
         return {"valid": False,
                 "reason": f"bad seats field: {seats!r}"}
     features = lic.get("features", [])
