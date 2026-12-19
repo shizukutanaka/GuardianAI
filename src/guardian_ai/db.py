@@ -544,19 +544,52 @@ def _backfill_chain(conn: sqlite3.Connection,
         conn.commit()
 
 
-def _row_hmac(*parts) -> str:
-    """HMAC a work-record row so a forged INSERT is detectable - an
-    attacker can add rows but cannot compute a valid signature without
-    the KMS-protected key."""
+def _legacy_row_hmac(*parts) -> str:
+    """The original work-record MAC, accepted only for rows already
+    written in that format. Its pipe concatenation is ambiguous and the
+    row id/table are outside the input, so new rows must use v2 below."""
     from guardian_ai.kms import get_key
     body = "|".join(str(p) for p in parts)
     return hmac.new(get_key("audit_chain"), body.encode("utf-8"),
                     hashlib.sha256).hexdigest()
 
 
-def _task_hmac(task_id: int, agent: str, status: str,
+def _work_record_hmac(table_name: str, row_id: int, *parts) -> str:
+    """HMAC a work-record row so a forged INSERT is detectable - an
+    attacker can add rows but cannot compute a valid signature without
+    the KMS-protected key. Binding the table and row id stops a valid
+    signature from being replayed onto a different row; length-prefixed,
+    type-tagged fields keep delimiters and text/integer rewrites inside
+    the authenticated content."""
+    values = (table_name, row_id) + parts
+    body = b"guardianai-work-record-v2\0" + b"".join(
+        _length_prefixed(_canonical_scalar(value)) for value in values)
+    return _hmac_sha256(body)
+
+
+def _work_signature_version(table_name: str, row_id, stored, *parts) -> int:
+    """Return the work-record MAC format `stored` authenticates as, or 0."""
+    if (not isinstance(stored, str) or not isinstance(row_id, int)
+            or isinstance(row_id, bool)):
+        return 0
+    if hmac.compare_digest(
+            stored, _work_record_hmac(table_name, row_id, *parts)):
+        return 2
+    if hmac.compare_digest(stored, _legacy_row_hmac(*parts)):
+        return 1
+    return 0
+
+
+def _row_hmac(row_id: int, agent: str, priority: str, description,
+              audit_entry_id) -> str:
+    return _work_record_hmac("tasks", row_id, agent, priority,
+                             description, audit_entry_id)
+
+
+def _task_hmac(row_id: int, task_id: int, agent: str, status: str,
                priority: str) -> str:
-    return _row_hmac(task_id, agent, status, priority)
+    return _work_record_hmac("task_queue", row_id, task_id, agent,
+                             status, priority)
 
 
 def _state_hmac(row_count: int, head: str) -> str:
@@ -1948,8 +1981,12 @@ def _verify_audit_chain_impl(conn: sqlite3.Connection,
     missing = [t for t in _EXPECTED_TRIGGERS if t not in present]
     # Work-record integrity: forged tasks/task_queue rows (invalid HMAC
     # or unsigned inserts after signing began) are detected here too,
-    # so a fabricated 'done' record is not mistaken for real work.
-    bad = _forged_work_records(conn)
+    # so a fabricated 'done' record is not mistaken for real work. The
+    # format counts disclose the verification scope: legacy work MACs
+    # authenticate their fields but not the row id/table binding that v2
+    # adds (same historical-compatibility rule as pre-v3 audit rows).
+    work_scan = _scan_work_signatures(conn)
+    bad = _forged_work_records(conn, work_scan)
     return _with_key_reinitialization_notice(
         {"ok": bad == 0, "broken_at": None, "entries": len(rows),
          "triggers_missing": missing, "forged_tasks": bad,
@@ -1960,9 +1997,12 @@ def _verify_audit_chain_impl(conn: sqlite3.Connection,
          "metadata_fields": ["id", "latency_ms"],
          "metadata_authenticated_rows": v3_rows,
          "metadata_unauthenticated_rows": legacy_rows + v2_rows,
+         "work_signature_legacy_rows": work_scan["legacy"],
+         "work_signature_v2_rows": work_scan["v2"],
+         "work_signature_replayed_rows": work_scan["replayed"],
          **highwater_info,
-         "reason": f"{bad} forged work-record row(s) - invalid "
-                   "signature" if bad else None})
+         "reason": f"{bad} forged work-record row(s) - invalid or "
+                   "replayed signature" if bad else None})
 
 
 def _verify_audit_chain_checked(conn: sqlite3.Connection,
@@ -2132,23 +2172,46 @@ def verify_backup_chain(backup_conn: sqlite3.Connection,
     return result
 
 
-def _forged_work_records(conn: sqlite3.Connection) -> int:
+def _iter_signed_work_rows(conn: sqlite3.Connection):
+    for rid, tid, agent, st, pri, sig in conn.execute(
+            "SELECT id, task_id, agent, status, priority, row_hmac "
+            "FROM task_queue WHERE row_hmac IS NOT NULL ORDER BY id"):
+        yield ("task_queue", rid, sig, _work_signature_version(
+            "task_queue", rid, sig, tid, agent, st, pri))
+    for rid, ag, pri, desc, eid, sig in conn.execute(
+            "SELECT id, agent, priority, description, audit_entry_id, "
+            "row_hmac FROM tasks WHERE row_hmac IS NOT NULL ORDER BY id"):
+        yield ("tasks", rid, sig, _work_signature_version(
+            "tasks", rid, sig, ag, pri, desc, eid))
+
+
+def _scan_work_signatures(conn: sqlite3.Connection) -> dict:
+    """Classify signed work-record rows by the MAC format they satisfy.
+    A repeated signature inside one table is a replay, not a second
+    legitimate row: the historical writer's signed inputs always contain
+    a per-row/per-request distinct value."""
+    scan = {"invalid": 0, "legacy": 0, "v2": 0, "replayed": 0}
+    seen = {table: set() for table in _WORK_TABLES}
+    for table, _, sig, version in _iter_signed_work_rows(conn):
+        if version == 0:
+            scan["invalid"] += 1
+        elif sig in seen[table]:
+            scan["replayed"] += 1
+            continue
+        else:
+            scan[{2: "v2", 1: "legacy"}[version]] += 1
+        seen[table].add(sig)
+    return scan
+
+
+def _forged_work_records(conn: sqlite3.Connection, scan: dict = None) -> int:
     """Count work-record rows (tasks + task_queue) whose HMAC signature
     is invalid, plus unsigned rows inside the authenticated signing range -
     i.e. forged INSERTs that could not produce a valid signature."""
-    bad = 0
+    scan = scan if scan is not None else _scan_work_signatures(conn)
+    bad = scan["invalid"] + scan["replayed"]
     contexts = {table: _work_integrity_context(conn, table)
                 for table in _WORK_TABLES}
-    for tid, agent, st, pri, sig in conn.execute(
-            "SELECT task_id, agent, status, priority, row_hmac "
-            "FROM task_queue WHERE row_hmac IS NOT NULL").fetchall():
-        if sig != _task_hmac(tid, agent, st, pri):
-            bad += 1
-    for ag, pri, desc, eid, sig in conn.execute(
-            "SELECT agent, priority, description, audit_entry_id, "
-            "row_hmac FROM tasks WHERE row_hmac IS NOT NULL").fetchall():
-        if sig != _row_hmac(ag, pri, desc, eid):
-            bad += 1
     for table, ctx in contexts.items():
         if ctx["boundary_error"]:
             bad += 1
@@ -2175,14 +2238,20 @@ def _forged_rows(conn: sqlite3.Connection) -> list:
         if ctx["legacy_mismatch"]:
             out.append({"table": table, "id": None, "agent": "",
                         "reason": "legacy unsigned-row boundary changed"})
+    seen_signatures = {table: set() for table in _WORK_TABLES}
     for rid, tid, agent, st, pri, sig in conn.execute(
             "SELECT id, task_id, agent, status, priority, row_hmac "
             "FROM task_queue ORDER BY id").fetchall():
         if sig is None:
             continue
-        if sig != _task_hmac(tid, agent, st, pri):
+        if not _work_signature_version(
+                "task_queue", rid, sig, tid, agent, st, pri):
             out.append({"table": "task_queue", "id": rid, "agent": agent,
                         "status": st, "reason": "invalid signature"})
+        elif sig in seen_signatures["task_queue"]:
+            out.append({"table": "task_queue", "id": rid, "agent": agent,
+                        "status": st, "reason": "duplicate signature"})
+        seen_signatures["task_queue"].add(sig)
     first_signed = contexts["task_queue"]["first_signed"]
     if first_signed is not None:
         for rid, agent in conn.execute(
@@ -2195,9 +2264,14 @@ def _forged_rows(conn: sqlite3.Connection) -> list:
             "row_hmac FROM tasks ORDER BY id").fetchall():
         if sig is None:
             continue
-        if sig != _row_hmac(ag, pri, desc, eid):
+        if not _work_signature_version(
+                "tasks", rid, sig, ag, pri, desc, eid):
             out.append({"table": "tasks", "id": rid, "agent": ag,
                         "description": desc, "reason": "invalid signature"})
+        elif sig in seen_signatures["tasks"]:
+            out.append({"table": "tasks", "id": rid, "agent": ag,
+                        "description": desc, "reason": "duplicate signature"})
+        seen_signatures["tasks"].add(sig)
     first_signed = contexts["tasks"]["first_signed"]
     if first_signed is not None:
         for rid, agent in conn.execute(
@@ -2212,8 +2286,26 @@ def _verify_task_signatures(conn: sqlite3.Connection) -> dict:
     bad = _forged_work_records(conn)
     return {"ok": bad == 0, "broken_at": None,
             "forged_tasks": bad,
-            "reason": f"{bad} forged work-record row(s) - invalid "
-                      "signature" if bad else None}
+            "reason": f"{bad} forged work-record row(s) - invalid or "
+                      "replayed signature" if bad else None}
+
+
+def _next_work_row_id(conn: sqlite3.Connection, table_name: str) -> int:
+    """Next AUTOINCREMENT row id for a work table. The id is part of the
+    v2 signature input, so it must be known before the INSERT."""
+    _check_work_table(table_name)
+    max_id = conn.execute(
+        f"SELECT COALESCE(MAX(id), 0) FROM {table_name}").fetchone()[0]
+    sequence = 0
+    has_sequence = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='sqlite_sequence'").fetchone() is not None
+    if has_sequence:
+        seq_row = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name=?",
+            (table_name,)).fetchone()
+        sequence = seq_row[0] if seq_row else 0
+    return max(max_id, sequence) + 1
 
 
 def record_tasks(conn: sqlite3.Connection, agent: str, complexity: str,
@@ -2231,28 +2323,43 @@ def record_tasks(conn: sqlite3.Connection, agent: str, complexity: str,
     for s in execution_steps or []:
         status_by_type.setdefault(
             s.get("step"), normalize.get(s.get("status"), "done"))
-    for step in steps:
-        stype = step.get("type")
-        if stype == "audit":
-            status = "done"  # this record itself is the audit trail
-        elif execution_steps is None:
-            status = "pending"  # no execution info - do not claim 'done'
-        else:
-            status = status_by_type.get(stype, "skipped")
-            # 'skipped' is honest when a gate (e.g. PHI) stopped the run
-        desc = step.get("description") or step.get("text") or stype
-        cur = conn.execute(
-            "INSERT INTO tasks (agent, priority, description, "
-            "audit_entry_id, row_hmac) VALUES (?, ?, ?, ?, ?)",
-            (agent, priority, desc, audit_entry_id,
-             _row_hmac(agent, priority, desc, audit_entry_id)))
-        tid = cur.lastrowid
-        conn.execute(
-            "INSERT INTO task_queue (task_id, agent, status, priority, "
-            "row_hmac) VALUES (?, ?, ?, ?, ?)",
-            (tid, agent, status, priority,
-             _task_hmac(tid, agent, status, priority)))
-    conn.commit()
+    started_immediate = False
+    if not conn.in_transaction:
+        # Hold the write lock before computing row ids. Without this two
+        # concurrent request threads could choose the same next id; the
+        # loser must fail visibly rather than sign the wrong row identity.
+        conn.execute("BEGIN IMMEDIATE")
+        started_immediate = True
+    try:
+        for step in steps:
+            stype = step.get("type")
+            if stype == "audit":
+                status = "done"  # this record itself is the audit trail
+            elif execution_steps is None:
+                status = "pending"  # no execution info - do not claim 'done'
+            else:
+                status = status_by_type.get(stype, "skipped")
+                # 'skipped' is honest when a gate (e.g. PHI) stopped the run
+            desc = step.get("description") or step.get("text") or stype
+            task_row_id = _next_work_row_id(conn, "tasks")
+            conn.execute(
+                "INSERT INTO tasks (id, agent, priority, description, "
+                "audit_entry_id, row_hmac) VALUES (?, ?, ?, ?, ?, ?)",
+                (task_row_id, agent, priority, desc, audit_entry_id,
+                 _row_hmac(task_row_id, agent, priority, desc,
+                           audit_entry_id)))
+            tid = task_row_id
+            queue_row_id = _next_work_row_id(conn, "task_queue")
+            conn.execute(
+                "INSERT INTO task_queue (id, task_id, agent, status, "
+                "priority, row_hmac) VALUES (?, ?, ?, ?, ?, ?)",
+                (queue_row_id, tid, agent, status, priority,
+                 _task_hmac(queue_row_id, tid, agent, status, priority)))
+        conn.commit()
+    except Exception:
+        if started_immediate:
+            conn.rollback()
+        raise
     _anchor_work_signing_boundaries(conn)
 
 

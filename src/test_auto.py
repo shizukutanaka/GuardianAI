@@ -5322,7 +5322,8 @@ def test():
         with tempfile.TemporaryDirectory() as td:
             os.environ['GUARDIANAI_DATA_DIR'] = td
             from guardian_ai.db import (init_database, audit_log, record_tasks,
-                                        verify_audit_chain, _forged_rows)
+                                        verify_audit_chain, _forged_rows,
+                                        _legacy_row_hmac)
 
             conn = init_database(os.path.join(td, 'signed.db'))
             entry_id = audit_log(conn, 'general', 'boundary probe', 'result')
@@ -5332,6 +5333,8 @@ def test():
                          audit_entry_id=entry_id)
             clean = verify_audit_chain(conn)
             assert clean['ok'] is True and clean['forged_tasks'] == 0, clean
+            assert clean['work_signature_v2_rows'] == 2, clean
+            assert clean['work_signature_legacy_rows'] == 0, clean
 
             for trig in ('tasks_no_update', 'tasks_no_delete',
                          'queue_no_update', 'queue_no_delete'):
@@ -5371,6 +5374,79 @@ def test():
             assert ('tasks', 1, 'unsigned insert') in unsigned, rows
             assert ('task_queue', 1, 'unsigned insert') in unsigned, rows
             conn.close()
+
+            # A signature copied verbatim onto a new row is still a forged
+            # INSERT: the attacker does not need the key when the row id is
+            # outside the MAC input. INSERT itself is allowed by the
+            # append-only triggers, so this probe needs no trigger removal.
+            replay = init_database(os.path.join(td, 'replay.db'))
+            entry_id = audit_log(replay, 'general', 'replay probe', 'result')
+            record_tasks(replay, 'general', 'simple',
+                         [{'type': 'think', 'description': 'signed original'}],
+                         [{'step': 'think', 'status': 'ok'}],
+                         audit_entry_id=entry_id)
+            original = replay.execute(
+                'SELECT task_id, agent, status, priority, row_hmac '
+                'FROM task_queue WHERE id = 1').fetchone()
+            replay.execute(
+                'INSERT INTO task_queue (task_id, agent, status, priority, '
+                'row_hmac) VALUES (?, ?, ?, ?, ?)', original)
+            replay.commit()
+            copied = verify_audit_chain(replay)
+            assert copied['ok'] is False, copied
+            assert copied['forged_tasks'] == 1, copied
+            assert copied['work_signature_v2_rows'] == 2, copied
+            assert copied['work_signature_legacy_rows'] == 0, copied
+            rows = _forged_rows(replay)
+            assert any(r.get('table') == 'task_queue' and r.get('id') == 2
+                       and r.get('reason') == 'invalid signature'
+                       for r in rows), rows
+            replay.close()
+
+            # Positive control: rows signed by the historical pipe-joined
+            # writer remain readable. Rejecting them would turn upgrade
+            # into a false forgery report for every existing install.
+            old_signed = init_database(os.path.join(td, 'old-signed.db'))
+            entry_id = audit_log(old_signed, 'general', 'old signed rows', 'result')
+            old_task_sig = _legacy_row_hmac(
+                'general', 'medium', 'historical signed step', entry_id)
+            old_signed.execute(
+                'INSERT INTO tasks (id, agent, priority, description, '
+                'audit_entry_id, row_hmac) VALUES (?, ?, ?, ?, ?, ?)',
+                (1, 'general', 'medium', 'historical signed step', entry_id,
+                 old_task_sig))
+            old_queue_sig = _legacy_row_hmac(
+                1, 'general', 'done', 'medium')
+            old_signed.execute(
+                'INSERT INTO task_queue (id, task_id, agent, status, priority, '
+                'row_hmac) VALUES (?, ?, ?, ?, ?, ?)',
+                (1, 1, 'general', 'done', 'medium', old_queue_sig))
+            old_signed.commit()
+            old_verify = verify_audit_chain(old_signed)
+            assert old_verify['ok'] is True, old_verify
+            assert old_verify['forged_tasks'] == 0, old_verify
+            assert old_verify['work_signature_legacy_rows'] == 2, old_verify
+            assert old_verify['work_signature_v2_rows'] == 0, old_verify
+
+            # The same verbatim-copy probe must also fail for rows left in
+            # the legacy format. Legacy MACs cannot bind the row id, but the
+            # copied duplicate itself is decisive evidence of replay.
+            old_queue_row = old_signed.execute(
+                'SELECT task_id, agent, status, priority, row_hmac '
+                'FROM task_queue WHERE id = 1').fetchone()
+            old_signed.execute(
+                'INSERT INTO task_queue (task_id, agent, status, priority, '
+                'row_hmac) VALUES (?, ?, ?, ?, ?)', old_queue_row)
+            old_signed.commit()
+            old_replay = verify_audit_chain(old_signed)
+            assert old_replay['ok'] is False, old_replay
+            assert old_replay['forged_tasks'] == 1, old_replay
+            assert old_replay['work_signature_replayed_rows'] == 1, old_replay
+            rows = _forged_rows(old_signed)
+            assert any(r.get('table') == 'task_queue' and r.get('id') == 2
+                       and r.get('reason') == 'duplicate signature'
+                       for r in rows), rows
+            old_signed.close()
 
             legacy = init_database(os.path.join(td, 'legacy.db'))
             legacy.execute(
