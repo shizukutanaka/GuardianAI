@@ -5428,9 +5428,50 @@ def test():
             assert old_verify['work_signature_legacy_rows'] == 2, old_verify
             assert old_verify['work_signature_v2_rows'] == 0, old_verify
 
-            # The same verbatim-copy probe must also fail for rows left in
-            # the legacy format. Legacy MACs cannot bind the row id, but the
-            # copied duplicate itself is decisive evidence of replay.
+            # Positive regression: the historical writer could legitimately
+            # emit identical legacy tasks signatures. Within one request,
+            # agent/priority/audit_entry_id are shared, and two same-type
+            # steps without descriptions both fall back to the step type as
+            # their description. The corresponding queue rows still have
+            # distinct signatures because their input includes the task id.
+            legitimate = init_database(os.path.join(td, 'legitimate-legacy.db'))
+            entry_id = audit_log(legitimate, 'general',
+                                 'two unlabeled think steps', 'result')
+            task_sigs, queue_sigs = [], []
+            for expected_task_id in (1, 2):
+                task_sig = _legacy_row_hmac(
+                    'general', 'medium', 'think', entry_id)
+                cur = legitimate.execute(
+                    'INSERT INTO tasks (agent, priority, description, '
+                    'audit_entry_id, row_hmac) VALUES (?, ?, ?, ?, ?)',
+                    ('general', 'medium', 'think', entry_id, task_sig))
+                task_id = cur.lastrowid
+                assert task_id == expected_task_id, (task_id, expected_task_id)
+                queue_sig = _legacy_row_hmac(
+                    task_id, 'general', 'done', 'medium')
+                legitimate.execute(
+                    'INSERT INTO task_queue (task_id, agent, status, priority, '
+                    'row_hmac) VALUES (?, ?, ?, ?, ?)',
+                    (task_id, 'general', 'done', 'medium', queue_sig))
+                task_sigs.append(task_sig)
+                queue_sigs.append(queue_sig)
+            legitimate.commit()
+            assert len(set(task_sigs)) == 1, task_sigs
+            assert len(set(queue_sigs)) == 2, queue_sigs
+            legitimate_verify = verify_audit_chain(legitimate)
+            assert legitimate_verify['ok'] is True, legitimate_verify
+            assert legitimate_verify['forged_tasks'] == 0, legitimate_verify
+            legacy_rows = legitimate_verify['work_signature_legacy_rows']
+            replayed_rows = legitimate_verify['work_signature_replayed_rows']
+            assert legacy_rows == 4, legitimate_verify
+            assert replayed_rows == 0, legitimate_verify
+            assert _forged_rows(legitimate) == [], _forged_rows(legitimate)
+            legitimate.close()
+
+            # The same verbatim-copy probe must also fail for task_queue rows
+            # left in the legacy format. Legacy MACs cannot bind the row id,
+            # but their input does contain the distinct referenced task id,
+            # so a duplicate queue signature is decisive evidence of replay.
             old_queue_row = old_signed.execute(
                 'SELECT task_id, agent, status, priority, row_hmac '
                 'FROM task_queue WHERE id = 1').fetchone()

@@ -2185,17 +2185,30 @@ def _iter_signed_work_rows(conn: sqlite3.Connection):
             "tasks", rid, sig, ag, pri, desc, eid))
 
 
+def _work_duplicate_signature_is_replay(table_name: str, version: int) -> bool:
+    """Whether a repeated otherwise-valid work-record signature is decisive
+    replay evidence. v2 authenticates the row id, and legacy task_queue
+    signatures authenticate a distinct task id. Legacy tasks signatures do
+    not: same-type steps without descriptions in one request legitimately
+    share every signed field."""
+    return version == 2 or (version == 1 and table_name == "task_queue")
+
+
 def _scan_work_signatures(conn: sqlite3.Connection) -> dict:
     """Classify signed work-record rows by the MAC format they satisfy.
-    A repeated signature inside one table is a replay, not a second
-    legitimate row: the historical writer's signed inputs always contain
-    a per-row/per-request distinct value."""
+    A repeated signature inside one table is replay evidence only when the
+    authenticated input must differ between legitimate rows. That premise
+    holds for task_queue (whose legacy input includes the task id) and v2
+    (which binds the row id), but not for legacy tasks rows: the historical
+    writer could sign identical no-description same-type steps in one
+    request."""
     scan = {"invalid": 0, "legacy": 0, "v2": 0, "replayed": 0}
     seen = {table: set() for table in _WORK_TABLES}
     for table, _, sig, version in _iter_signed_work_rows(conn):
         if version == 0:
             scan["invalid"] += 1
-        elif sig in seen[table]:
+        elif (sig in seen[table]
+              and _work_duplicate_signature_is_replay(table, version)):
             scan["replayed"] += 1
             continue
         else:
@@ -2206,8 +2219,9 @@ def _scan_work_signatures(conn: sqlite3.Connection) -> dict:
 
 def _forged_work_records(conn: sqlite3.Connection, scan: dict = None) -> int:
     """Count work-record rows (tasks + task_queue) whose HMAC signature
-    is invalid, plus unsigned rows inside the authenticated signing range -
-    i.e. forged INSERTs that could not produce a valid signature."""
+    is invalid or decisive replay evidence, plus unsigned rows inside the
+    authenticated signing range - i.e. forged INSERTs that could not produce
+    a valid signature."""
     scan = scan if scan is not None else _scan_work_signatures(conn)
     bad = scan["invalid"] + scan["replayed"]
     contexts = {table: _work_integrity_context(conn, table)
@@ -2244,11 +2258,14 @@ def _forged_rows(conn: sqlite3.Connection) -> list:
             "FROM task_queue ORDER BY id").fetchall():
         if sig is None:
             continue
-        if not _work_signature_version(
-                "task_queue", rid, sig, tid, agent, st, pri):
+        version = _work_signature_version(
+            "task_queue", rid, sig, tid, agent, st, pri)
+        if not version:
             out.append({"table": "task_queue", "id": rid, "agent": agent,
                         "status": st, "reason": "invalid signature"})
-        elif sig in seen_signatures["task_queue"]:
+        elif (sig in seen_signatures["task_queue"]
+              and _work_duplicate_signature_is_replay(
+                  "task_queue", version)):
             out.append({"table": "task_queue", "id": rid, "agent": agent,
                         "status": st, "reason": "duplicate signature"})
         seen_signatures["task_queue"].add(sig)
@@ -2264,11 +2281,13 @@ def _forged_rows(conn: sqlite3.Connection) -> list:
             "row_hmac FROM tasks ORDER BY id").fetchall():
         if sig is None:
             continue
-        if not _work_signature_version(
-                "tasks", rid, sig, ag, pri, desc, eid):
+        version = _work_signature_version(
+            "tasks", rid, sig, ag, pri, desc, eid)
+        if not version:
             out.append({"table": "tasks", "id": rid, "agent": ag,
                         "description": desc, "reason": "invalid signature"})
-        elif sig in seen_signatures["tasks"]:
+        elif (sig in seen_signatures["tasks"]
+              and _work_duplicate_signature_is_replay("tasks", version)):
             out.append({"table": "tasks", "id": rid, "agent": ag,
                         "description": desc, "reason": "duplicate signature"})
         seen_signatures["tasks"].add(sig)
