@@ -937,14 +937,32 @@ class _Handler(BaseHTTPRequestHandler):
                 _status_payload(conn, self.server.executor),
                 ensure_ascii=False))
         elif self.path.startswith("/api/history"):
-            try:
-                n = int(self.path.split("n=")[1].split("&")[0])
-            except (IndexError, ValueError):
+            from urllib.parse import parse_qs, urlsplit
+            split = urlsplit(self.path)
+            if split.path != "/api/history":
+                self._send(404, json.dumps({"error": "not found"}))
+                return
+            values = parse_qs(split.query).get("n")
+            if values is None:
                 n = 15
+                valid = True
+            elif len(values) == 1:
+                try:
+                    n = int(values[0])
+                    valid = 1 <= n <= 200
+                except ValueError:
+                    n = 15
+                    valid = False
+            else:
+                n = 15
+                valid = False
+            if not valid:
+                self._send(400, json.dumps(
+                    {"error": "n must be an integer between 1 and 200"}))
+                return
             rows = conn.execute(
                 "SELECT id, agent, request, timestamp, latency_ms "
-                "FROM audit_logs ORDER BY id DESC LIMIT ?",
-                (min(200, max(1, n)),)).fetchall()
+                "FROM audit_logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
             self._send(200, json.dumps(
                 [{"id": r[0], "agent": r[1], "request": r[2],
                   "timestamp": r[3], "latency_ms": r[4]}
@@ -1107,10 +1125,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(400, json.dumps(
                     {"error": "request body must be a JSON object"}))
                 return
-            text = str(payload.get("text", "")).strip()
-            if not text:
-                self._send(400, json.dumps({"error": "empty request"}))
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                self._send(400, json.dumps(
+                    {"error": "text must be a non-empty string"}))
                 return
+            text = text.strip()
             conn = _conn()  # raises are caught by the outer boundary
             try:
                 # Same gate as the CLI (Socratic): never silently write to
@@ -1167,7 +1187,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(400, json.dumps(
                     {"error": "request body must be a JSON object"}))
                 return
-            path = Path(str(payload.get("path", "")).strip())
+            raw_path = payload.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                self._send(400, json.dumps(
+                    {"error": "path must be a non-empty string"}))
+                return
+            path = Path(raw_path.strip())
             try:
                 raw = Encryption().decrypt(path.read_text(encoding="utf-8"))
             except ValueError:
@@ -1226,6 +1251,31 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(500, json.dumps({"error": str(e)}))
 
 
+def _saved_ui_url_matches(url: str, port: int) -> bool:
+    """Whether ui_url.txt has the exact loopback shape serve() writes.
+
+    The file is persisted input on the second-launch path. Accepting any
+    string would let corrupted/replaced content turn `ui` into arbitrary
+    browser navigation (potentially off-machine), when the writer only
+    ever means the local dashboard."""
+    try:
+        from urllib.parse import parse_qs, urlsplit
+        split = urlsplit(url)
+        port_matches = split.port == port
+    except ValueError:
+        return False
+    if (split.scheme != "http" or split.hostname != HOST
+            or not port_matches or split.username or split.password
+            or split.path not in ("", "/") or split.fragment):
+        return False
+    query = parse_qs(split.query)
+    token = query.get("t")
+    lang = query.get("lang")
+    return (token is not None and len(token) == 1 and bool(token[0])
+            and set(query) <= {"t", "lang"}
+            and (lang is None or (len(lang) == 1 and lang[0] in ("ja", "en"))))
+
+
 def _write_ui_url(url_file, url: str) -> None:
     url_file.write_text(url, encoding="utf-8")
     if os.name != "nt":
@@ -1252,11 +1302,16 @@ def serve(port: int = PORT, open_browser: bool = True,
                     encoding="utf-8").strip()
             except Exception:
                 pass
-            if saved:
+            if saved and _saved_ui_url_matches(saved, port):
                 print(f"GuardianAI is already running - opening "
                       f"{saved.split('?')[0]}")
                 if open_browser:
                     webbrowser.open(saved)
+            elif saved:
+                print(f"GuardianAI is already running on "
+                      f"http://{HOST}:{port}, but ui_url.txt is not a "
+                      "valid local dashboard URL - use the URL printed "
+                      "by the first instance.")
             else:
                 print(f"GuardianAI is already running on "
                       f"http://{HOST}:{port} - use the URL printed by "

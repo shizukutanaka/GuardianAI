@@ -254,7 +254,7 @@ def handle_message(msg):
             return _result(req_id, _tool_result(
                 {"error": f"unknown tool: {params['name']}"},
                 is_error=True))
-        arguments = params.get("arguments") or {}
+        arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             return _error(req_id, -32602,
                           "invalid params: 'arguments' must be an object")

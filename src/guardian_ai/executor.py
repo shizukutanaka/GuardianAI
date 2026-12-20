@@ -97,18 +97,72 @@ def _sentences(text: str) -> List[str]:
     return [s.strip() for s in _SENTENCE_SPLIT.split(text) if s.strip()]
 
 
-def _find_local_files(request: str, root: Optional[Path] = None) -> List[Path]:
+def _file_ingest_shape(path: Path):
+    """Return (shape, size) for an ingestion candidate.
+
+    The size cap is a safety boundary, not permission to pretend the
+    referenced file did not exist: callers use the shape to disclose why
+    a file was not ingested."""
+    try:
+        if not path.is_file():
+            return "not-file", None
+        size = path.stat().st_size
+    except OSError:
+        return "unreadable", None
+    if size == 0:
+        return "empty", size
+    if size > MAX_FILE_BYTES:
+        return "oversize", size
+    return "ok", size
+
+
+def _find_local_files(request: str, root: Optional[Path] = None):
     """Resolve local files referenced in the request.
 
-    Direct paths are checked first; a bare filename (e.g. 'server.py') is
-    then located under `root` via LocalSearch with the same exclusions.
+    Returns (files, skipped). `skipped` records existing files excluded by
+    the ingestion boundaries (size/file-count caps or emptiness) so the
+    executor can say so instead of falsely reporting that no file was
+    referenced. Direct paths are checked first; a bare filename (e.g.
+    'server.py') is then located under `root` via LocalSearch with the
+    same exclusions.
     """
     from guardian_ai.local_search import LocalSearch
 
     root = Path(root) if root else Path.cwd()
     files: List[Path] = []
+    skipped: List[Dict[str, str]] = []
     seen = set()
+    seen_skipped = set()
     searcher = None
+
+    def skip(path: Path, reason: str) -> None:
+        try:
+            key = (str(path.resolve()), reason)
+        except OSError:
+            key = (str(path), reason)
+        if key in seen_skipped:
+            return
+        seen_skipped.add(key)
+        skipped.append({"name": path.name, "reason": reason})
+
+    def skip_shape(path: Path, shape: str) -> None:
+        if shape == "empty":
+            skip(path, "empty file")
+        elif shape == "oversize":
+            skip(path, f"exceeds the {MAX_FILE_BYTES}-byte cap")
+        elif shape == "unreadable":
+            skip(path, "unreadable")
+
+    def accept(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in seen:
+            return
+        if len(files) >= MAX_FILES:
+            skip(path, f"beyond the {MAX_FILES}-file ingestion cap")
+            return
+        files.append(path)
+        seen.add(resolved)
+
     for token in re.findall(r"[^\s\"'、。，,()（）「」『』]+", request):
         token = token.strip("<>[]{}:;|")
         if not token or "." not in token:
@@ -116,29 +170,28 @@ def _find_local_files(request: str, root: Optional[Path] = None) -> List[Path]:
         p = Path(token)
         if not p.is_absolute():
             p = root / p
-        try:
-            if p.is_file() and 0 < p.stat().st_size <= MAX_FILE_BYTES:
-                if p.resolve() not in seen:
-                    files.append(p)
-                    seen.add(p.resolve())
-                continue
-        except OSError:
+        shape, _ = _file_ingest_shape(p)
+        if shape != "not-file":
+            if shape == "ok":
+                accept(p)
+            else:
+                skip_shape(p, shape)
             continue
         if token == os.path.basename(token):
             searcher = searcher or LocalSearch(str(root))
+            first_invalid = None
             for hit in searcher.find_file(token):
                 hp = Path(hit)
-                try:
-                    ok = hp.is_file() and 0 < hp.stat().st_size <= MAX_FILE_BYTES
-                except OSError:
-                    ok = False
-                if ok and hp.resolve() not in seen:
-                    files.append(hp)
-                    seen.add(hp.resolve())
+                shape, _ = _file_ingest_shape(hp)
+                if shape == "ok":
+                    accept(hp)
                     break
-        if len(files) >= MAX_FILES:
-            break
-    return files[:MAX_FILES]
+                if first_invalid is None:
+                    first_invalid = (hp, shape)
+            else:
+                if first_invalid is not None:
+                    skip_shape(*first_invalid)
+    return files[:MAX_FILES], skipped
 
 
 def _read_text(path: Path) -> str:
@@ -195,12 +248,19 @@ def _verify_unknowns(unknowns: List[str], corpus: str) -> List[Dict[str, str]]:
 
 
 def _synthesize(agent: str, files: List[Path], evidence: List[Dict[str, str]],
-                verification: List[Dict[str, str]]) -> str:
+                verification: List[Dict[str, str]],
+                skipped: List[Dict[str, str]] = None) -> str:
     lines = [f"[GuardianAI/{agent}] ローカル解析結果"]
+    skipped = skipped or []
     if files:
         lines.append(f"ソース: {', '.join(p.name for p in files)} ({len(files)} ファイル)")
+    elif skipped:
+        lines.append("ソース: リクエスト本文のみ (参照ファイルはすべて除外)")
     else:
         lines.append("ソース: リクエスト本文のみ (ファイル参照なし)")
+    if skipped:
+        lines.append("除外: " + ", ".join(
+            f"{item['name']} ({item['reason']})" for item in skipped))
     if evidence:
         kinds = {}
         for e in evidence:
@@ -287,7 +347,7 @@ class Executor:
         steps: List[Dict[str, str]] = []
 
         # --- step 1: ingestion -------------------------------------------
-        files = _find_local_files(request, self.search_root)
+        files, skipped_files = _find_local_files(request, self.search_root)
         corpus_parts = [request]
         read_files: List[Path] = []
         failed = []
@@ -299,9 +359,18 @@ class Executor:
                 failed.append(p.name)
         corpus = "\n".join(corpus_parts)
         ing_status = "ok" if not failed else ("partial" if read_files else "fail")
+        if skipped_files and ing_status == "ok":
+            ing_status = "partial"
         detail = f"{len(read_files)} file(s), {len(corpus)} chars"
+        notes = []
         if failed:
-            detail += f" (unreadable: {', '.join(failed)})"
+            notes.append(f"unreadable: {', '.join(failed)}")
+        if skipped_files:
+            notes.append("skipped: " + ", ".join(
+                f"{item['name']} ({item['reason']})"
+                for item in skipped_files))
+        if notes:
+            detail += " (" + "; ".join(notes) + ")"
         steps.append({"step": "ingestion", "status": ing_status,
                       "detail": detail})
 
@@ -349,7 +418,8 @@ class Executor:
                                 f"{len(verification)} evidence_found"})
 
         # --- step 4: synthesis -------------------------------------------
-        answer = _synthesize(agent, read_files, evidence, verification)
+        answer = _synthesize(agent, read_files, evidence, verification,
+                             skipped_files)
         llm = self._llm_synthesize(
             request, analysis.get("model", ""), evidence, verification)
         llm_model = None
