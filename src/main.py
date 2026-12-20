@@ -522,26 +522,42 @@ def main() -> None:
             if cmd == "help":
                 print(_CLI_STR[lang]["help"])
                 continue
-            if cmd.startswith("history --json") or cmd.startswith("history "):
+            if cmd == "history" or cmd.startswith("history "):
                 # 'history --json [N]' gives the same entries in a
                 # machine-readable form (consistent with status/verify
                 # --json); the cap is configurable, not a fixed 50.
-                if cmd.startswith("history --json"):
-                    import json as _json
-                    parts = cmd.split()
-                    try:
+                parts = cmd.split()
+                json_mode = len(parts) > 1 and parts[1] == "--json"
+                valid_shape = ((len(parts) in (2, 3)) if json_mode
+                               else (len(parts) in (1, 2)
+                                     and (len(parts) == 1
+                                          or parts[1] != "--json")))
+                try:
+                    if json_mode:
                         lim = int(parts[2]) if len(parts) > 2 else 50
-                    except ValueError:
-                        lim = 50
+                    else:
+                        lim = int(parts[1]) if len(parts) > 1 else 10
+                except ValueError:
+                    lim = 0
+                if not valid_shape or lim < 1:
+                    message = "history count must be a positive integer"
+                    if json_mode:
+                        import json as _json
+                        print(_json.dumps({"error": message}))
+                    else:
+                        print(message)
+                    continue
+                if json_mode:
+                    import json as _json
+                    total = conn.execute(
+                        "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
                     rows = conn.execute(
                         "SELECT id, agent, request, result, timestamp, "
                         "latency_ms FROM audit_logs ORDER BY id DESC "
-                        "LIMIT ?", (max(1, lim),)).fetchall()
+                        "LIMIT ?", (min(lim, total),)).fetchall()
                     # same warning as text history - the --json variant
                     # must not silently skip the broken-chain signal.
                     broken = not verify_audit_chain(conn).get("ok")
-                    total = conn.execute(
-                        "SELECT COUNT(*) FROM audit_logs").fetchone()[0]
                     print(_json.dumps(
                         {"chain_broken": broken,
                          "truncated": len(rows) < total,
@@ -553,15 +569,11 @@ def main() -> None:
                                      for r in rows]},
                         ensure_ascii=False))
                     continue
-                try:
-                    n = int(cmd.split()[1]) if cmd != "history" else 10
-                except (IndexError, ValueError):
-                    n = 10
                 # same gate as export/backup - warn before showing a
                 # compromised trail, don't silently present tampered data.
                 if not verify_audit_chain(conn).get("ok"):
                     print(_t(lang, "warn_history"))
-                show_history(conn, max(1, n))
+                show_history(conn, lim)
                 continue
             if cmd == "ui" or cmd.startswith("ui "):
                 # 'ui en' / 'ui ja' opens the dashboard in that locale -

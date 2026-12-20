@@ -37,7 +37,7 @@ and can be hard-disabled via the `no_network` setting).
 ✓ integrity: ok (HMAC chain + chain_state + append-only triggers,
   tamper-evident; work records signed)
 ✓ agents: 7 (all AgentType values seeded)
-✓ tests: 86/86 PASS (assertions actually execute; includes a main.py
+✓ tests: 87/87 PASS (assertions actually execute; includes a main.py
   import check)
 ```
 

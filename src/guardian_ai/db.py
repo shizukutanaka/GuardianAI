@@ -2359,7 +2359,8 @@ def record_tasks(conn: sqlite3.Connection, agent: str, complexity: str,
             else:
                 status = status_by_type.get(stype, "skipped")
                 # 'skipped' is honest when a gate (e.g. PHI) stopped the run
-            desc = step.get("description") or step.get("text") or stype
+            desc = (step.get("description") or step.get("desc")
+                    or step.get("text") or stype)
             task_row_id = _next_work_row_id(conn, "tasks")
             conn.execute(
                 "INSERT INTO tasks (id, agent, priority, description, "
@@ -2425,6 +2426,11 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
 
     from guardian_ai.encryption import Encryption
 
+    # `limit` feeds the SQL LIMIT clause: negative values are SQLite's
+    # "unlimited", and strings coerce - both misreport `truncated`.
+    if limit is not None and (isinstance(limit, bool)
+                              or not isinstance(limit, int) or limit < 0):
+        raise ValueError("export limit must be a non-negative integer or None")
     # Entries, chain_state, and the work record must come from one SQLite
     # snapshot. Otherwise a concurrent audit append can land after the
     # entries scan but before the signed head is read, producing an export

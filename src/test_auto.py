@@ -385,6 +385,22 @@ def test():
         assert out4['status'] == 'done'
         assert len(out4['files']) == 1
         assert any(e['kind'] == 'error' for e in out4['evidence'])
+
+        # The size cap is necessary, but dropping an existing referenced
+        # file without saying so makes 'no file reference' a false claim.
+        big = os.path.join(td, 'big.log')
+        with open(big, 'w', encoding='utf-8') as f:
+            f.write('x' * (64 * 1024 + 1))
+        out5 = Executor(llm=OllamaClient(host='http://127.0.0.1:9', timeout=1),
+                        search_root=td).execute('inspect big.log',
+                                                router.analyze('inspect big.log'))
+        assert out5['files'] == []
+        ingestion = out5['steps'][0]
+        assert ingestion['status'] == 'partial', ingestion
+        assert 'exceeds the 65536-byte cap' in ingestion['detail'], ingestion
+        assert 'big.log' in ingestion['detail'], ingestion
+        assert 'ファイル参照なし' not in out5['answer'], out5['answer']
+        assert 'big.log' in out5['answer'], out5['answer']
 """ + FOOTER,
 
     "ollama": HEADER + """
@@ -742,6 +758,16 @@ def test():
         assert 'secret request 42' not in raw   # ciphertext on disk
         dec = Encryption().decrypt(raw)
         assert 'secret request 42' in dec       # decrypts back
+
+        # limit feeds SQL LIMIT unvalidated: negative means "unlimited"
+        # in SQLite and strings coerce - both misreport `truncated`.
+        for bad in (-1, '1', 1.5, True):
+            try:
+                export_audit(conn, limit=bad, out_dir=td)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f'limit {bad!r} accepted')
         conn.close()
 """ + FOOTER,
 
@@ -2129,6 +2155,40 @@ def test():
     # (which import guardian_ai.*) would never notice.
     import importlib, main
     importlib.reload(main)
+
+    # `history` is a command, not a request to classify/audit. The bare
+    # documented form must take the same read-only path as `history N`.
+    import json, os, sqlite3, subprocess, tempfile
+    src_dir = os.path.abspath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), '..'))
+    main_py = os.path.join(src_dir, 'main.py')
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['GUARDIANAI_DATA_DIR'] = td
+        env['GUARDIANAI_NO_NETWORK'] = '1'
+        cp = subprocess.run([sys.executable, main_py, 'history'],
+                            capture_output=True, text=True, timeout=30,
+                            env=env)
+        assert cp.returncode == 0, cp.stderr
+        assert '(no audit entries)' in cp.stdout, cp.stdout
+        conn = sqlite3.connect(os.path.join(td, 'shield_ai.db'))
+        count = conn.execute('SELECT COUNT(*) FROM audit_logs').fetchone()[0]
+        conn.close()
+        assert count == 0, count
+
+        for args in (['history', 'abc'], ['history', '0'],
+                     ['history', '-2']):
+            cp = subprocess.run([sys.executable, main_py] + args,
+                                capture_output=True, text=True, timeout=30,
+                                env=env)
+            assert cp.returncode == 0, (args, cp.stderr)
+            assert 'positive integer' in cp.stdout, (args, cp.stdout)
+        cp = subprocess.run(
+            [sys.executable, main_py, 'history', '--json', 'abc'],
+            capture_output=True, text=True, timeout=30, env=env)
+        assert cp.returncode == 0, cp.stderr
+        payload = json.loads(cp.stdout)
+        assert 'error' in payload and 'entries' not in payload, payload
 """ + FOOTER,
 
     "config": HEADER + """
@@ -2605,6 +2665,13 @@ def test():
     assert 'audit_entries' in s and 'chain' in s
     assert get('/api/verify')['ok'] is True
     assert isinstance(get('/api/history?n=5'), list)
+    for bad in ('/api/history?n=abc', '/api/history?n=0',
+                '/api/history?n=-1', '/api/history?n=201'):
+        try:
+            get(bad)
+            assert False, f'{bad} must be rejected'
+        except urllib.error.HTTPError as e:
+            assert e.code == 400, (bad, e.code)
     assert isinstance(get('/api/tasks'), list)
     req = urllib.request.Request(base + '/api/request',
         data=json.dumps({'text':'server ERROR check'}).encode(),
@@ -2662,6 +2729,19 @@ def test():
             code, raw = raw_post('/api/request', body)
             assert code == 400, (body, code, raw[:200])
             assert b'request body must be a JSON object' in raw
+        # JSON values of the wrong type are not strings to coerce with
+        # str(): processing their Python repr would audit a request the
+        # caller never submitted.
+        for value in (42, True, None, [], {'x': 1}):
+            body = json.dumps({'text': value}).encode()
+            code, raw = raw_post('/api/request', body)
+            assert code == 400, (value, code, raw[:200])
+            assert b'text must be a non-empty string' in raw
+        for value in (42, True, None, [], {'x': 1}, ''):
+            body = json.dumps({'path': value}).encode()
+            code, raw = raw_post('/api/decrypt', body)
+            assert code == 400, (value, code, raw[:200])
+            assert b'path must be a non-empty string' in raw
         # the normal object shape keeps working end-to-end
         body = json.dumps({'text': 'server ERROR check'}).encode()
         assert raw_post('/api/request', body)[0] == 200
@@ -2879,6 +2959,41 @@ def test():
         assert url_file.read_text(encoding='utf-8') == url
         if os.name != 'nt':
             assert stat.S_IMODE(url_file.stat().st_mode) == 0o600
+
+    # ui_url.txt is persisted input on the second-launch path. The writer
+    # only emits a loopback URL for the UI port; the reader must not turn
+    # corrupted or replaced content into an arbitrary browser navigation.
+    import socket
+    import guardian_ai.webui as webui
+    listener = socket.socket()
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    opened = []
+    real_open = webui.webbrowser.open
+    webui.webbrowser.open = opened.append
+    old_data_dir = os.environ.get('GUARDIANAI_DATA_DIR')
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            ui_file = Path(td) / 'ui_url.txt'
+            good = f'http://127.0.0.1:{port}/?t=test-token&lang=ja'
+            ui_file.write_text(good, encoding='utf-8')
+            webui.serve(port=port, open_browser=True)
+            assert opened == [good], opened
+
+            opened.clear()
+            ui_file.write_text('https://example.invalid/collect',
+                               encoding='utf-8')
+            webui.serve(port=port, open_browser=True)
+            assert opened == [], opened
+    finally:
+        webui.webbrowser.open = real_open
+        listener.close()
+        if old_data_dir is None:
+            os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        else:
+            os.environ['GUARDIANAI_DATA_DIR'] = old_data_dir
 """ + FOOTER,
 
     "webui_log_perm": HEADER + """
@@ -5526,6 +5641,39 @@ def test():
                 os.environ[k] = v
 """ + FOOTER,
 
+    "work_record_plan_descriptions": HEADER + """
+def test():
+    import tempfile
+    names = ('GUARDIANAI_KEY_AUDIT_CHAIN', 'SHIELDAI_KEY_AUDIT_CHAIN',
+             'GUARDIANAI_KEY_AUDIT_CHAIN_HIGHWATER',
+             'SHIELDAI_KEY_AUDIT_CHAIN_HIGHWATER',
+             'GUARDIANAI_KEY', 'SHIELDAI_KEY', 'GUARDIANAI_DATA_DIR')
+    saved = {k: os.environ.pop(k, None) for k in names}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ['GUARDIANAI_DATA_DIR'] = td
+            from guardian_ai.db import init_database, audit_log, record_tasks
+            from guardian_ai.router import Router
+
+            conn = init_database(os.path.join(td, 'work.db'))
+            analysis = Router().analyze('server error investigation plan')
+            entry_id = audit_log(conn, 'general', 'probe', 'result')
+            record_tasks(conn, 'general', analysis['complexity'],
+                         analysis['tasks'], [], audit_entry_id=entry_id)
+            stored = [r[0] for r in conn.execute(
+                'SELECT description FROM tasks ORDER BY id').fetchall()]
+            expected = [step['desc'] for step in analysis['tasks']]
+            assert stored == expected, (stored, expected)
+            assert all(desc != step['type']
+                       for desc, step in zip(stored, analysis['tasks']))
+            conn.close()
+    finally:
+        os.environ.pop('GUARDIANAI_DATA_DIR', None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+""" + FOOTER,
+
     "key_reinitialization_fail_closed": HEADER + """
 def test():
     import tempfile
@@ -5648,6 +5796,19 @@ def test():
     assert len(lines) == 2, lines
     assert lines[0]["id"] == 1 and lines[0]["error"]["code"] == -32602
     assert lines[1]["id"] == 2 and lines[1]["result"] == {}
+
+    # An explicit non-object `arguments` value is invalid even when it is
+    # falsy; treating null/[] as an omitted object silently changes the
+    # request shape. (An omitted arguments member remains valid.)
+    for bad_arguments in (None, [], False, 0, ''):
+        resp = handle_message({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "list_agents", "arguments": bad_arguments}})
+        assert resp["error"]["code"] == -32602, (bad_arguments, resp)
+    resp = handle_message({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "list_agents"}})
+    assert "result" in resp, resp
 """ + FOOTER,
 }
 
