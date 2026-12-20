@@ -2189,6 +2189,23 @@ def test():
         assert cp.returncode == 0, cp.stderr
         payload = json.loads(cp.stdout)
         assert 'error' in payload and 'entries' not in payload, payload
+
+        huge = '99999999999999999999999999999'
+        cp = subprocess.run([sys.executable, main_py, 'history', huge],
+                            capture_output=True, text=True, timeout=30,
+                            env=env)
+        assert cp.returncode == 0, (cp.returncode, cp.stdout, cp.stderr)
+        assert '(no audit entries)' in cp.stdout, cp.stdout
+
+        seed = subprocess.run(
+            [sys.executable, main_py, 'patrol regression history request'],
+            capture_output=True, text=True, timeout=30, env=env)
+        assert seed.returncode == 0, (seed.returncode, seed.stderr)
+        cp = subprocess.run([sys.executable, main_py, 'history', huge],
+                            capture_output=True, text=True, timeout=30,
+                            env=env)
+        assert cp.returncode == 0, (cp.returncode, cp.stdout, cp.stderr)
+        assert 'patrol regression history request' in cp.stdout, cp.stdout
 """ + FOOTER,
 
     "config": HEADER + """

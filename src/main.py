@@ -351,15 +351,16 @@ def _is_no_network() -> bool:
 def show_history(conn, limit: int = 10) -> None:
     # show a snippet of the result too - a request without its outcome
     # is half an audit view (the user can't see what the agent did).
+    total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
     rows = conn.execute(
         "SELECT id, agent, substr(request, 1, 50), timestamp, "
         "latency_ms, substr(result, 1, 50) "
-        "FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        "FROM audit_logs ORDER BY id DESC LIMIT ?",
+        (min(limit, total),)).fetchall()
     if not rows:
         print(_t(_lang_hint(), "no_entries"))
         return
     # say when the view is capped - N rows are not the whole trail.
-    total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
     if len(rows) < total:
         print(_t(_lang_hint(), "showing", shown=len(rows),
                  total=total))
