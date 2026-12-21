@@ -2441,6 +2441,7 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
     if snapshot:
         conn.execute("BEGIN")
     try:
+        total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
         if limit is None:
             rows = conn.execute(
                 "SELECT id, agent, request, result, timestamp, latency_ms, "
@@ -2448,8 +2449,8 @@ def export_audit(conn: sqlite3.Connection, limit: int = None,
         else:
             rows = conn.execute(
                 "SELECT id, agent, request, result, timestamp, latency_ms, "
-                "chain_hash FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        total = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+                "chain_hash FROM audit_logs ORDER BY id DESC LIMIT ?",
+                (min(limit, total),)).fetchall()
         truncated = len(rows) < total
         state = conn.execute(
             "SELECT row_count, head, state_hmac FROM chain_state "
