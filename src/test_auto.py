@@ -761,13 +761,27 @@ def test():
 
         # limit feeds SQL LIMIT unvalidated: negative means "unlimited"
         # in SQLite and strings coerce - both misreport `truncated`.
-        for bad in (-1, '1', 1.5, True):
+        for bad in (-1, -(2**64), '1', 1.5, True):
             try:
                 export_audit(conn, limit=bad, out_dir=td)
             except ValueError:
                 pass
             else:
                 raise AssertionError(f'limit {bad!r} accepted')
+
+        import json
+        for huge in (2**63 - 1, 2**63, 2**64):
+            huge_path = export_audit(conn, limit=huge, out_dir=td)
+            huge_payload = json.loads(Encryption().decrypt(
+                open(huge_path, encoding='utf-8').read()))
+            assert len(huge_payload['entries']) == 1, huge
+            assert huge_payload['truncated'] is False, huge
+        audit_log(conn, 'general', 'second request', 'second result')
+        capped_path = export_audit(conn, limit=1, out_dir=td)
+        capped_payload = json.loads(Encryption().decrypt(
+            open(capped_path, encoding='utf-8').read()))
+        assert len(capped_payload['entries']) == 1
+        assert capped_payload['truncated'] is True
         conn.close()
 """ + FOOTER,
 
