@@ -2726,14 +2726,17 @@ def test():
     srv.token = 'test-tok'
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
-    def raw_post(path, body=b'', length=None):
+    def raw_post(path, body=b'', length=None, origin=None):
         if length is None:
             length = str(len(body))
+        origin_line = (f'Origin: {origin}\\r\\n'
+                       if origin is not None else '')
         head = (f'POST {path} HTTP/1.1\\r\\n'
                 f'Host: 127.0.0.1:{port}\\r\\n'
                 'X-Token: test-tok\\r\\n'
                 'Content-Type: application/json\\r\\n'
                 f'Content-Length: {length}\\r\\n'
+                f'{origin_line}'
                 '\\r\\n').encode('ascii')
         with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
             sock.settimeout(5)
@@ -2773,8 +2776,24 @@ def test():
             code, raw = raw_post('/api/decrypt', body)
             assert code == 400, (value, code, raw[:200])
             assert b'path must be a non-empty string' in raw
-        # the normal object shape keeps working end-to-end
+        # Browser Origins are authorities, not string prefixes: a suffix,
+        # userinfo, or a longer loopback-looking IP is a foreign host even
+        # when the header starts with the exact legitimate origin text.
         body = json.dumps({'text': 'server ERROR check'}).encode()
+        for origin in ('http://127.0.0.1:8765', 'http://localhost:8765'):
+            code, raw = raw_post('/api/request', body, origin=origin)
+            assert code == 200, (origin, code, raw[:200])
+        for origin in ('http://127.0.0.1.evil.example',
+                       'http://localhost.evil.example',
+                       'http://127.0.0.1@evil.example',
+                       'http://user@127.0.0.1:8765',
+                       'http://127.0.0.10:8765',
+                       'https://127.0.0.1:8765',
+                       'http://evil.example'):
+            code, raw = raw_post('/api/request', body, origin=origin)
+            assert code == 403, (origin, code, raw[:200])
+            assert b'foreign origin' in raw, (origin, raw[:200])
+        # the normal object shape keeps working end-to-end
         assert raw_post('/api/request', body)[0] == 200
     finally:
         srv.shutdown()

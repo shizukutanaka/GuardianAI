@@ -23,6 +23,7 @@ import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from guardian_ai.compliance import redact
 from guardian_ai.db import (init_database, audit_log, export_audit,
@@ -1014,10 +1015,19 @@ class _Handler(BaseHTTPRequestHandler):
         # protection (the JSON preflight blocks reads, not the request
         # itself). Reject any non-localhost Origin.
         origin = self.headers.get("Origin", "")
-        if origin and not origin.startswith(("http://127.0.0.1",
-                                             "http://localhost")):
-            self._send(403, json.dumps({"error": "foreign origin"}))
-            return
+        if origin:
+            try:
+                parsed = urlsplit(origin)
+                hostname = parsed.hostname
+                local = (parsed.scheme == "http"
+                         and hostname in ("127.0.0.1", "localhost")
+                         and parsed.username is None
+                         and parsed.password is None)
+            except ValueError:
+                local = False
+            if not local:
+                self._send(403, json.dumps({"error": "foreign origin"}))
+                return
         # Same reasoning as Origin: the body cap applies to EVERY POST,
         # not just /api/request - an unchecked rfile.read() on any path
         # is the same memory-exhaustion vector.
